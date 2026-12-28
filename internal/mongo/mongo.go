@@ -196,7 +196,7 @@ func (m *Mongo) cmd(ctx context.Context, d time.Duration, out any, q bson.D) err
 
 func (m *Mongo) spawn(ctx context.Context) error {
 	if !exists(m.bin("mongod")) {
-		return errors.New("na tym serwerze nie ma MongoDB; uruchom instalator z poleceniem engine")
+		return errors.New("na tym serwerze nie ma MongoDB; uruchom get.sh z poleceniem engine")
 	}
 	for _, d := range []string{m.data(), filepath.Dir(m.Sock())} {
 		if err := os.MkdirAll(d, 0o700); err != nil {

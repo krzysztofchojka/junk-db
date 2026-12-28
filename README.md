@@ -35,6 +35,8 @@ Panel → Serwery → Aktualizuj wszystkie, albo `jdb update`. Serwery aktualizu
 
 Serwery w wersji 0.2 i starsze zaktualizuj raz ręcznie: `curl -fsSL $get | sudo sh -s update`. Dopiero to polecenie instaluje usługę aktualizacji.
 
+Aktualizacja podmienia tylko program. MongoDB (od wersji 0.5) doinstaluj raz na serwerach, które mają ją trzymać: `curl -fsSL $get | sudo sh -s engine`. Świadek jej nie potrzebuje.
+
 ## Dostęp spoza sieci (443)
 
 Aplikacja na obcym serwerze łączy się przez `https://` z dowolnym serwerem junk-db. Nie trzeba otwierać portów baz ani dodawać maszyny do sieci. Klucz do jednej bazy tworzysz w panelu: Bazy → Dostęp z zewnątrz (albo `jdb access sklep nazwa`). Usunięcie klucza zrywa też trwające połączenia. Wystarczy, że serwer z danymi ma adres `https://`, a proxy przepuszcza WebSockets.

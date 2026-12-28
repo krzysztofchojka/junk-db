@@ -1,12 +1,12 @@
 #!/bin/sh
 # Pobiera wydanie junk-db, sprawdza podpis i uruchamia instalator:
 #   curl -fsSL https://github.com/krzysztofchojka/junk-db/releases/latest/download/get.sh | sudo sh -s POLECENIE…
-# POLECENIE jak w install.sh: init, join albo update. JDB_VERSION=v0.2.0 wybiera wydanie.
+# POLECENIE jak w install.sh: init, join, update albo engine. JDB_VERSION=v0.2.0 wybiera wydanie.
 set -eu
 die() { echo "Błąd: $*" >&2; exit 1; }
 main() {
   repo=${JDB_REPO:-krzysztofchojka/junk-db}; ver=${JDB_VERSION:-}
-  [ $# -gt 0 ] || die "podaj polecenie: init, join albo update"
+  [ $# -gt 0 ] || die "podaj polecenie: init, join, update albo engine"
   [ "$(id -u)" = 0 ] || die "uruchom przez sudo"
   command -v openssl >/dev/null || die "brak openssl (apt install openssl), bez niego nie sprawdzę podpisu"
   arch=$(dpkg --print-architecture 2>/dev/null) || die "obsługiwane są Ubuntu i Debian"

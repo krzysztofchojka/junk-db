@@ -725,7 +725,7 @@ func (n *Node) fits(engine string, ids []string) error {
 	defer n.mu.Unlock()
 	for _, id := range ids {
 		if !n.others[id].Mongo {
-			return fmt.Errorf("na serwerze %s nie ma MongoDB: nie działa albo ma za stary procesor lub system", n.view.Nodes[id].Name)
+			return fmt.Errorf("na serwerze %s nie ma MongoDB. Zainstaluj ją tam raz: curl -fsSL https://github.com/krzysztofchojka/junk-db/releases/latest/download/get.sh | sudo sh -s engine", n.view.Nodes[id].Name)
 		}
 	}
 	return nil
