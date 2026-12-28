@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"errors"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -13,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"junkdb/internal/engine"
+	"junkdb/internal/maria"
 	"junkdb/internal/mesh"
 	"junkdb/internal/pg"
 	"junkdb/internal/state"
@@ -23,7 +26,7 @@ import (
 type run struct {
 	n    *Node
 	name string
-	pg   *pg.PG
+	pg   engine.Engine
 
 	open  atomic.Bool // główny z ważnymi ustawieniami: wolno przyjmować połączenia
 	read  atomic.Bool // świeża kopia do odczytu
@@ -34,8 +37,10 @@ type run struct {
 	st       DBStat
 	fails    int
 	lost     time.Time // od kiedy kopia synchroniczna nie odpowiada
+	target   int64     // zmiana, którą kandydat na pełną kopię musi mieć
 	idle     time.Time // od kiedy ta kopia nic nie dostaje
 	stopping bool
+	saving   sync.Mutex // trwa kopia zapasowa
 	busy     sync.Mutex // trzyma je krok w toku
 	lis      []net.Listener
 }
@@ -59,7 +64,21 @@ func (n *Node) sync() {
 			continue
 		}
 		dir := filepath.Join(n.cfg.Dir, "db", name)
-		r := &run{n: n, name: name, pg: &pg.PG{Bin: n.cfg.PgBin, Lib: n.cfg.PgLib, Dir: dir, Name: name, Node: n.mesh.ID, Port: d.Port + n.cfg.Shift, Sec: sec}}
+		r := &run{n: n, name: name}
+		feed, err := r.feed()
+		if err != nil {
+			log.Printf("%s: %v", name, err)
+			continue
+		}
+		if port := d.Port + n.cfg.Shift; d.Engine == "mariadb" {
+			root := n.cfg.Maria
+			if root == "" {
+				root = "/opt/junk-db/maria"
+			}
+			r.pg = &maria.Maria{Root: root, Dir: dir, Base: d.User(), Node: n.mesh.ID, Port: feed, Sec: sec, Fetch: r.fetch}
+		} else {
+			r.pg = &pg.PG{Bin: n.cfg.PgBin, Lib: n.cfg.PgLib, Dir: dir, Base: d.User(), Node: n.mesh.ID, Port: port, Sec: sec}
+		}
 		if err := r.listen(d); err != nil {
 			if n.bad[name] != err.Error() {
 				log.Printf("%s: %v", name, err)
@@ -142,10 +161,10 @@ func (r *run) shutdown() {
 	r.fence()
 }
 
-func (r *run) note(up, primary bool, lsn int64) {
+func (r *run) note(up, primary bool, s engine.Status) {
 	r.up.Store(up)
 	r.mu.Lock()
-	r.st.Running, r.st.Primary, r.st.LSN = up, primary, lsn
+	r.st.Running, r.st.Primary, r.st.LSN, r.st.Recv, r.st.Semi = up, primary, s.LSN, s.Receiving, s.Semi
 	r.mu.Unlock()
 }
 
@@ -168,7 +187,7 @@ func (r *run) asPrimary(ctx context.Context, d state.DB) error {
 		r.fence()
 		if r.pg.HasData() && !r.pg.IsStandby() && r.pg.Running() {
 			log.Printf("%s: brak większości serwerów, zatrzymuję zapis", r.name)
-			r.note(false, false, 0)
+			r.note(false, false, engine.Status{})
 			return r.pg.Stop("immediate")
 		}
 		return nil
@@ -177,18 +196,18 @@ func (r *run) asPrimary(ctx context.Context, d state.DB) error {
 		if d.Ready { // pusta baza w miejscu utraconej skasowałaby też kopie
 			return errors.New("brak danych na głównym serwerze; przełącz bazę na kopię albo odtwórz backup")
 		}
-		if err := r.pg.Init(ctx); err != nil {
-			os.RemoveAll(filepath.Join(r.pg.Dir, "data"))
+		if err := r.initDB(ctx, d); err != nil {
+			os.RemoveAll(filepath.Join(r.n.cfg.Dir, "db", r.name, "data"))
 			return err
 		}
 	}
 	if !r.pg.Running() {
-		r.note(false, false, 0)
+		r.note(false, false, engine.Status{})
 		if err := r.pg.Start(ctx, d.Sync); err != nil {
 			r.fails++
 			if r.fails >= 3 && d.Sync != "" { // silnik nie wstaje, oddaj bazę kopii
-				log.Printf("%s: PostgreSQL nie wstaje, oddaję bazę kopii", r.name)
-				d.Primary, d.Sync, d.Move = d.Sync, "", ""
+				log.Printf("%s: silnik nie wstaje, oddaję bazę kopii", r.name)
+				d.Primary, d.Sync, d.Cand, d.Move = d.Sync, "", "", ""
 				return errors.Join(err, r.n.apply(state.Cmd{Op: "db", DB: &d}))
 			}
 			return err
@@ -208,15 +227,24 @@ func (r *run) asPrimary(ctx context.Context, d state.DB) error {
 			return err
 		}
 	}
-	r.note(true, true, s.LSN)
+	r.note(true, true, s)
 	if !d.Ready {
+		if m, ok := r.pg.(*maria.Maria); ok {
+			if err := m.Touch(ctx); err != nil {
+				return err
+			}
+		}
 		d.Ready = true
 		return r.n.apply(state.Cmd{Op: "db", DB: &d})
 	}
 	if d.Move != "" {
 		return r.move(d)
 	}
-	if err := r.keepSync(ctx, d, s); err != nil {
+	keep := r.keepSync
+	if d.Engine == "mariadb" {
+		keep = r.keepSemi
+	}
+	if err := keep(ctx, d, s); err != nil {
 		return err
 	}
 	if r.n.leased() {
@@ -229,14 +257,14 @@ func (r *run) asPrimary(ctx context.Context, d state.DB) error {
 // PostgreSQL i tego, która kopia żyje. Kolejność jest istotna: kopię ogłaszamy
 // dopiero, gdy ma wszystko, a zwalniamy silnik z czekania dopiero, gdy sieć
 // uzgodni, że ta kopia nie może już przejąć bazy.
-func (r *run) keepSync(ctx context.Context, d state.DB, s pg.Status) error {
-	find := func(id string) (pg.Replica, bool) {
+func (r *run) keepSync(ctx context.Context, d state.DB, s engine.Status) error {
+	find := func(id string) (engine.Replica, bool) {
 		for _, x := range s.Replicas {
 			if x.Name == id && x.Streaming {
 				return x, true
 			}
 		}
-		return pg.Replica{}, false
+		return engine.Replica{}, false
 	}
 	alone := func() error {
 		d.Sync = ""
@@ -298,7 +326,7 @@ func (r *run) keepSync(ctx context.Context, d state.DB, s pg.Status) error {
 		}
 		return nil
 	}
-	best := pg.Replica{Lag: 16 << 20}
+	best := engine.Replica{Lag: 16 << 20}
 	for _, x := range s.Replicas {
 		if x.Streaming && x.Lag < best.Lag && slices.Contains(d.Members, x.Name) {
 			best = x
@@ -310,6 +338,112 @@ func (r *run) keepSync(ctx context.Context, d state.DB, s pg.Status) error {
 	return nil
 }
 
+// peer: co lider ostatnio wiedział o kopii; ok tylko dla świeżych wiadomości.
+func (r *run) peer(id string) (DBStat, bool) {
+	r.n.mu.Lock()
+	defer r.n.mu.Unlock()
+	x, ok := r.n.others[id]
+	if !ok || !time.Now().Before(r.n.lease) {
+		return DBStat{}, false
+	}
+	// Wiek liczymy zegarem lidera, względem naszego własnego wpisu.
+	age := r.n.others[r.n.mesh.ID].Seen.Sub(x.Seen)
+	s := x.DBs[r.name]
+	return s, age < 4*time.Second && s.Running && !s.Primary && s.Recv
+}
+
+// keepSemi: to samo co keepSync, ale w MariaDB główny nie wybiera, kto
+// potwierdza zapisy. Dlatego sieć wskazuje jedną kopię (Cand), tylko ona
+// włącza potwierdzanie, a główny pilnuje, żeby potwierdzał dokładnie jeden.
+func (r *run) keepSemi(ctx context.Context, d state.DB, s engine.Status) error {
+	alone := func() error {
+		d.Sync, d.Cand, r.target, r.lost = "", "", 0, time.Time{}
+		if err := r.n.apply(state.Cmd{Op: "db", DB: &d}); err != nil {
+			return err
+		}
+		return r.pg.SetSync(ctx, "")
+	}
+	if !d.Safe {
+		if d.Sync != "" || d.Cand != "" || s.Semi {
+			return alone()
+		}
+		return nil
+	}
+	id := d.Sync
+	if id == "" {
+		id = d.Cand
+	}
+	if id == "" {
+		if s.Semi {
+			return alone()
+		}
+		best := int64(-1)
+		for _, m := range d.Members {
+			if x, ok := r.peer(m); ok && x.LSN > best && s.LSN-x.LSN < 10000 {
+				d.Cand, best = m, x.LSN
+			}
+		}
+		if d.Cand != "" {
+			return r.n.apply(state.Cmd{Op: "db", DB: &d})
+		}
+		return nil
+	}
+	x, ok := r.peer(id)
+	if ok = ok && x.Semi && s.Clients == 1; !ok {
+		if r.lost.IsZero() {
+			r.lost = time.Now()
+		}
+		wait := 5 * time.Second
+		if d.Sync == "" {
+			wait = 15 * time.Second // kandydat dopiero się przełącza
+		}
+		if time.Since(r.lost) < wait {
+			return nil
+		}
+		log.Printf("%s: kopia %.8s nie potwierdza zapisów, pracuję bez niej", r.name, id)
+		return alone()
+	}
+	r.lost = time.Time{}
+	if !s.Semi {
+		r.target = 0
+		return r.pg.SetSync(ctx, id)
+	}
+	if d.Sync != "" {
+		return nil
+	}
+	if r.target == 0 { // zmierzone już przy włączonym czekaniu
+		r.target = max(s.LSN, 1)
+	}
+	if x.LSN < r.target {
+		return nil
+	}
+	r.target = 0
+	d.Sync, d.Cand = id, ""
+	log.Printf("%s: kopia %.8s ma komplet, zapisy są w dwóch miejscach", r.name, id)
+	return r.n.apply(state.Cmd{Op: "db", DB: &d})
+}
+
+// drain wstrzymuje zapisy i czeka, aż kopia odbierze ostatni.
+func (r *run) drain(m *maria.Maria, to string) error {
+	ctx := context.Background()
+	if err := m.ReadOnly(ctx, true); err != nil {
+		return err
+	}
+	for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		s, err := m.Status(ctx)
+		if err != nil {
+			break
+		}
+		if x, ok := r.peer(to); ok && x.LSN >= s.LSN {
+			if err := m.Stop("fast"); err != nil {
+				return err
+			}
+			return m.Demote()
+		}
+	}
+	return errors.Join(errors.New("przełączenie odłożone: kopia nie nadąża"), m.ReadOnly(ctx, false))
+}
+
 // move: planowane przełączenie. Zwykłe zatrzymanie PostgreSQL czeka, aż kopia
 // odbierze wszystko, więc nic nie ginie.
 func (r *run) move(d state.DB) error {
@@ -318,11 +452,16 @@ func (r *run) move(d state.DB) error {
 		return errors.Join(errors.New("przełączenie anulowane: ta kopia nie ma kompletu danych"), r.n.apply(state.Cmd{Op: "db", DB: &d}))
 	}
 	r.open.Store(false)
+	if m, ok := r.pg.(*maria.Maria); ok {
+		if err := r.drain(m, d.Move); err != nil {
+			return err
+		}
+	}
 	if err := r.pg.Stop("fast"); err != nil {
 		return err
 	}
-	r.note(false, false, 0)
-	d.Primary, d.Sync, d.Move = d.Move, "", ""
+	r.note(false, false, engine.Status{})
+	d.Primary, d.Sync, d.Cand, d.Move = d.Move, "", "", ""
 	return r.n.apply(state.Cmd{Op: "db", DB: &d})
 }
 
@@ -332,7 +471,7 @@ func (r *run) asReplica(ctx context.Context, d state.DB) error {
 	}
 	if r.pg.HasData() && !r.pg.IsStandby() {
 		r.read.Store(false)
-		r.note(false, false, 0)
+		r.note(false, false, engine.Status{})
 		if r.pg.Running() {
 			if err := r.pg.Stop("immediate"); err != nil {
 				return err
@@ -358,7 +497,7 @@ func (r *run) asReplica(ctx context.Context, d state.DB) error {
 	}
 	if !r.pg.Running() {
 		r.read.Store(false)
-		r.note(false, false, 0)
+		r.note(false, false, engine.Status{})
 		if err := r.pg.Start(ctx, ""); err != nil {
 			return err
 		}
@@ -367,8 +506,11 @@ func (r *run) asReplica(ctx context.Context, d state.DB) error {
 	if err != nil {
 		return err
 	}
-	r.note(true, !s.Standby, s.LSN)
+	r.note(true, !s.Standby, s)
 	r.read.Store(s.Receiving)
+	if err := r.pg.Follow(ctx, r.n.leased() && (d.Sync == r.n.mesh.ID || d.Cand == r.n.mesh.ID)); err != nil {
+		return err
+	}
 	if s.Receiving || !r.n.leased() {
 		r.idle = time.Time{}
 		return nil
@@ -418,6 +560,34 @@ func (r *run) listen(d state.DB) error {
 		}()
 	}
 	return nil
+}
+
+// feed to osobny port dla replikacji MariaDB. Nie czeka na nowego głównego jak
+// porty aplikacji: czekający wątek replikacji wstrzymywałby własną promocję.
+func (r *run) feed() (int, error) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return 0, err
+	}
+	r.lis = append(r.lis, l)
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				if d, ok := r.n.db(r.name); ok && d.Primary != r.n.mesh.ID {
+					if b := r.remote(d.Primary); b != nil {
+						mesh.Pipe(c, b)
+						return
+					}
+				}
+				c.Close()
+			}()
+		}
+	}()
+	return l.Addr().(*net.TCPAddr).Port, nil
 }
 
 func (r *run) client(c net.Conn, readOnly bool) {
@@ -490,4 +660,30 @@ func (n *Node) serveDB(from, name string, c net.Conn) {
 		return
 	}
 	r.local(c)
+}
+
+// fetch prosi głównego o strumień z pełną kopią (MariaDB).
+func (r *run) fetch() (io.ReadCloser, error) {
+	d, ok := r.n.db(r.name)
+	if !ok {
+		return nil, errors.New("nie znam tej bazy")
+	}
+	c, err := r.n.mesh.Dial(d.Primary, mesh.Header{Kind: "clone", Arg: r.name})
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (n *Node) serveClone(from, name string, c net.Conn) {
+	defer c.Close()
+	n.mu.Lock()
+	r := n.runs[name]
+	n.mu.Unlock()
+	if r == nil || n.role(from) != "data" || !r.open.Load() {
+		return
+	}
+	if err := r.pg.Backup(context.Background(), c); err != nil {
+		log.Printf("%s: wysyłanie kopii: %v", name, err)
+	}
 }

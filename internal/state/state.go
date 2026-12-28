@@ -28,17 +28,28 @@ type DB struct {
 	// Sync to kopia, która ma każdy potwierdzony zapis. Tylko ona może przejąć
 	// bazę w trybie bezpiecznym. Pusta = główny pracuje sam.
 	Sync   string `json:"sync,omitempty"`
+	Cand   string `json:"cand,omitempty"` // MariaDB: kopia, która dopiero ma zostać pełną
 	Safe   bool   `json:"safe"`
+	Base   string `json:"base,omitempty"` // nazwa bazy i użytkownika, gdy inna niż Name (po odtworzeniu)
+	From   string `json:"from,omitempty"` // backup, z którego baza ma powstać
 	Move   string `json:"move,omitempty"` // trwa planowane przełączenie
 	Ready  bool   `json:"ready"`          // baza została kiedyś utworzona
 	Secret []byte `json:"secret"`         // hasła, zaszyfrowane przed świadkami
 	Rev    uint64 `json:"rev"`
 }
 
+func (d DB) User() string {
+	if d.Base != "" {
+		return d.Base
+	}
+	return d.Name
+}
+
 type State struct {
 	Nodes  map[string]mesh.Peer `json:"nodes"`
 	DBs    map[string]DB        `json:"dbs"`
-	Tokens map[string]Token     `json:"tokens"` // skrót sekretu → zaproszenie
+	Backup []byte               `json:"backup,omitempty"` // miejsce na kopie, zaszyfrowane
+	Tokens map[string]Token     `json:"tokens"`           // skrót sekretu → zaproszenie
 }
 
 type Token struct {
@@ -52,6 +63,7 @@ type Cmd struct {
 	DB    *DB        `json:"db,omitempty"` // Rev musi być równe obecnemu
 	Hash  string     `json:"hash,omitempty"`
 	Token *Token     `json:"token,omitempty"`
+	Raw   []byte     `json:"raw,omitempty"`
 	Now   time.Time  `json:"now,omitzero"`
 }
 
@@ -71,7 +83,7 @@ func NewFSM() *FSM {
 func (f *FSM) Get() State {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	s := State{Nodes: maps.Clone(f.s.Nodes), DBs: maps.Clone(f.s.DBs), Tokens: maps.Clone(f.s.Tokens)}
+	s := State{Backup: f.s.Backup, Nodes: maps.Clone(f.s.Nodes), DBs: maps.Clone(f.s.DBs), Tokens: maps.Clone(f.s.Tokens)}
 	for k, d := range s.DBs {
 		d.Members = slices.Clone(d.Members)
 		s.DBs[k] = d
@@ -90,6 +102,8 @@ func (f *FSM) Apply(l *raft.Log) any {
 	switch c.Op {
 	case "node":
 		f.s.Nodes[c.Node.ID] = *c.Node
+	case "backup":
+		f.s.Backup = c.Raw
 	case "token":
 		f.s.Tokens[c.Hash] = *c.Token
 	case "join": // zaproszenie działa raz

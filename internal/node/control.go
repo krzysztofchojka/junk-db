@@ -12,19 +12,24 @@ import (
 	"strings"
 	"time"
 
+	"junkdb/internal/backup"
+	"junkdb/internal/engine"
 	"junkdb/internal/mesh"
 	"junkdb/internal/state"
 )
 
 // Sterowanie z wiersza poleceń przez gniazdo dostępne tylko dla właściciela.
 type Req struct {
-	Cmd     string   `json:"cmd"`
-	Name    string   `json:"name,omitempty"`
-	Role    string   `json:"role,omitempty"`
-	Node    string   `json:"node,omitempty"`
-	Members []string `json:"members,omitempty"`
-	Port    int      `json:"port,omitempty"`
-	Safe    bool     `json:"safe,omitempty"`
+	Cmd     string        `json:"cmd"`
+	Engine  string        `json:"engine,omitempty"`
+	Name    string        `json:"name,omitempty"`
+	Role    string        `json:"role,omitempty"`
+	Node    string        `json:"node,omitempty"`
+	Members []string      `json:"members,omitempty"`
+	Port    int           `json:"port,omitempty"`
+	Safe    bool          `json:"safe,omitempty"`
+	From    string        `json:"from,omitempty"`
+	Target  backup.Target `json:"target,omitzero"`
 }
 
 type Status struct {
@@ -75,7 +80,7 @@ func Ask(dir string, q Req) (string, error) {
 		return "", errors.New("junk-db nie działa na tym serwerze")
 	}
 	defer c.Close()
-	r, err := exchange(c, q, 60*time.Second)
+	r, err := exchange(c, q, 6*time.Hour) // kopia dużej bazy trwa
 	return r.Text, err
 }
 
@@ -115,7 +120,7 @@ func (n *Node) do(q Req) (string, error) {
 		}
 		b, _ := json.Marshal(invite{n.cfg.Addr, n.mesh.ID, sec, q.Role})
 		return "jdb1." + base64.RawURLEncoding.EncodeToString(b), nil
-	case "create":
+	case "create", "restore":
 		var ids []string
 		for _, m := range q.Members {
 			id, err := n.find(m)
@@ -124,7 +129,50 @@ func (n *Node) do(q Req) (string, error) {
 			}
 			ids = append(ids, id)
 		}
-		return "", n.CreateDB(q.Name, q.Port, ids, q.Safe)
+		if q.Cmd == "restore" {
+			return "", n.restoreDB(q.From, q.Name, q.Port, ids)
+		}
+		return "", n.createDB(state.DB{Name: q.Name, Engine: q.Engine, Port: q.Port, Members: ids, Safe: q.Safe},
+			engine.Secret{Super: hexed(24), Repl: hexed(24), App: hexed(16)})
+	case "backup-to":
+		return "", n.setTarget(q.Target)
+	case "backup":
+		d, ok := n.db(q.Name)
+		if !ok {
+			return "", errors.New("nie ma takiej bazy")
+		}
+		c, err := n.mesh.Dial(d.Primary, mesh.Header{Kind: "save", Arg: q.Name})
+		if err != nil {
+			return "", err
+		}
+		defer c.Close()
+		var r reply
+		if err := json.NewDecoder(c).Decode(&r); err != nil {
+			return "", err
+		}
+		if r.Error != "" {
+			return "", errors.New(r.Error)
+		}
+		return r.Text, nil
+	case "backups":
+		_, s, err := n.target()
+		if err != nil {
+			return "", err
+		}
+		l, err := s.List(context.Background(), "")
+		if err != nil {
+			return "", err
+		}
+		var b strings.Builder
+		for _, x := range l {
+			fmt.Fprintf(&b, "%s  %.1f MB\n", x.Name, float64(x.Size)/1e6)
+		}
+		return strings.TrimSpace(b.String()), nil
+	case "rescue":
+		if n.cfg.Role != "data" {
+			return "", errors.New("świadek nie ma klucza")
+		}
+		return "jdbkey1." + base64.RawURLEncoding.EncodeToString(n.cfg.DataKey), nil
 	case "url":
 		d, ok := n.db(q.Name)
 		if !ok {
@@ -134,7 +182,10 @@ func (n *Node) do(q Req) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		u := "postgresql://" + d.Name + ":" + s.App + "@127.0.0.1:%d/" + d.Name + "?sslmode=disable"
+		u := "postgresql://" + d.User() + ":" + s.App + "@127.0.0.1:%d/" + d.User() + "?sslmode=disable"
+		if d.Engine == "mariadb" {
+			u = "mysql://" + d.User() + ":" + s.App + "@127.0.0.1:%d/" + d.User()
+		}
 		return fmt.Sprintf(u+"\n"+u, d.Port+n.cfg.Shift, d.ReadPort+n.cfg.Shift), nil
 	case "switch":
 		id, err := n.find(q.Node)

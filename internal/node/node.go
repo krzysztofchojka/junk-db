@@ -26,8 +26,8 @@ import (
 	"github.com/hashicorp/raft"
 	raftboltdb "github.com/hashicorp/raft-boltdb/v2"
 
+	"junkdb/internal/engine"
 	"junkdb/internal/mesh"
-	"junkdb/internal/pg"
 	"junkdb/internal/state"
 )
 
@@ -50,6 +50,7 @@ type Config struct {
 	Dir     string `json:"dir"`
 	PgBin   string `json:"pg_bin,omitempty"`
 	PgLib   string `json:"pg_lib,omitempty"`
+	Maria   string `json:"maria,omitempty"` // katalog z usr/ MariaDB
 	// Shift przesuwa lokalne porty baz, gdy na tym serwerze są zajęte.
 	Shift int         `json:"port_shift,omitempty"`
 	Peers []mesh.Peer `json:"peers"` // ostatnio znane, na czas startu
@@ -78,7 +79,10 @@ type DBStat struct {
 	Running bool   `json:"running"`
 	Primary bool   `json:"primary"`
 	LSN     int64  `json:"lsn"`
+	Recv    bool   `json:"recv,omitempty"` // kopia dostaje zmiany na bieżąco
+	Semi    bool   `json:"semi,omitempty"` // MariaDB: kopia potwierdza zapisy
 	Error   string `json:"error,omitempty"`
+	Backup  string `json:"backup,omitempty"` // dlaczego ostatnia kopia zapasowa się nie udała
 }
 
 type beat struct {
@@ -106,7 +110,8 @@ type Node struct {
 	in   chan net.Conn // połączenia Raft
 
 	mu     sync.Mutex
-	view   state.State // stan z ostatniej odpowiedzi lidera
+	view   state.State         // stan z ostatniej odpowiedzi lidera
+	others map[string]NodeStat // i to, co wtedy wiedział o serwerach
 	lease  time.Time
 	runs   map[string]*run
 	bad    map[string]string   // bazy, których nie da się tu uruchomić, i powód
@@ -227,6 +232,7 @@ func (n *Node) Run(ctx context.Context, bootstrap bool) error {
 	defer ctl.Close()
 	go n.mesh.Run(ctx)
 	go n.lead(ctx)
+	go n.nightly(ctx)
 	log.Printf("junk-db: serwer %s (%.8s) działa", n.cfg.Name, n.mesh.ID)
 	for ctx.Err() == nil {
 		n.beat()
@@ -298,6 +304,22 @@ func (n *Node) handle(from string, h mesh.Header, c net.Conn) {
 		case <-time.After(5 * time.Second):
 			c.Close()
 		}
+	case "save": // prośba o kopię zapasową do głównego
+		defer c.Close()
+		n.mu.Lock()
+		r := n.runs[h.Arg]
+		n.mu.Unlock()
+		var a reply
+		err := errors.New("nie znam tej bazy")
+		if r != nil && n.role(from) == "data" {
+			a.Text, err = r.backupNow(context.Background())
+		}
+		if err != nil {
+			a.Error = err.Error()
+		}
+		json.NewEncoder(c).Encode(a)
+	case "clone":
+		n.serveClone(from, h.Arg, c)
 	case "db":
 		n.serveDB(from, h.Arg, c)
 	case "beat", "beat-view", "apply", "join":
@@ -383,7 +405,7 @@ func (n *Node) leader(from, kind string, d *json.Decoder) (r reply, err error) {
 	n.grant[from], n.seen[from] = now, NodeStat{now, b.DBs}
 	s := n.fsm.Get()
 	s.Tokens = nil
-	r.State = &s
+	r.State, r.Seen = &s, maps.Clone(n.seen)
 	return
 }
 
@@ -402,7 +424,7 @@ func (n *Node) beat() {
 	r, err := n.call("beat", b)
 	if err == nil && r.State != nil {
 		n.mu.Lock()
-		n.view, n.lease = *r.State, sent.Add(leaseTTL)
+		n.view, n.lease, n.others = *r.State, sent.Add(leaseTTL), r.Seen
 		n.mu.Unlock()
 		n.remember(r.State.Nodes)
 	}
@@ -478,7 +500,7 @@ func (n *Node) lead(ctx context.Context) {
 		for _, d := range n.fsm.Get().DBs {
 			if to := n.successor(d); to != "" {
 				log.Printf("%s: główny %.8s nie odpowiada, przejmuje %.8s", d.Name, d.Primary, to)
-				d.Primary, d.Sync, d.Move = to, "", ""
+				d.Primary, d.Sync, d.Cand, d.Move = to, "", "", ""
 				if err := n.commit(state.Cmd{Op: "db", DB: &d}); err != nil {
 					log.Printf("%s: przełączenie nieudane: %v", d.Name, err)
 				}
@@ -529,27 +551,35 @@ func gcm(key []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(b)
 }
 
-func seal(key []byte, name string, s pg.Secret) ([]byte, error) {
+func sealed(key []byte, name string, b []byte) ([]byte, error) {
 	a, err := gcm(key)
 	if err != nil {
 		return nil, err
 	}
-	b, _ := json.Marshal(s)
 	nonce := random(a.NonceSize())
 	return a.Seal(nonce, nonce, b, []byte(name)), nil
 }
 
-func unseal(key []byte, name string, b []byte) (s pg.Secret, err error) {
+func open(key []byte, name string, b []byte) ([]byte, error) {
 	a, err := gcm(key)
 	if err != nil {
-		return s, err
+		return nil, err
 	}
 	if len(b) < a.NonceSize() {
-		return s, errors.New("uszkodzone hasła bazy")
+		return nil, errors.New("uszkodzone dane")
 	}
-	p, err := a.Open(nil, b[:a.NonceSize()], b[a.NonceSize():], []byte(name))
+	return a.Open(nil, b[:a.NonceSize()], b[a.NonceSize():], []byte(name))
+}
+
+func seal(key []byte, name string, s engine.Secret) ([]byte, error) {
+	b, _ := json.Marshal(s)
+	return sealed(key, name, b)
+}
+
+func unseal(key []byte, name string, b []byte) (s engine.Secret, err error) {
+	p, err := open(key, name, b)
 	if err != nil {
-		return s, err
+		return s, fmt.Errorf("hasła bazy %s: %w", name, err)
 	}
 	return s, json.Unmarshal(p, &s)
 }
@@ -559,9 +589,12 @@ func hexed(k int) string  { return hex.EncodeToString(random(k)) }
 
 var goodName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,30}$`)
 
-func (n *Node) CreateDB(name string, port int, members []string, safe bool) error {
-	if !goodName.MatchString(name) || name == "postgres" || name == "junkdb_repl" {
-		return errors.New("nazwa bazy: małe litery, cyfry i _, do 31 znaków")
+func (n *Node) createDB(d state.DB, sec engine.Secret) error {
+	if !goodName.MatchString(d.Name) || slices.Contains([]string{"postgres", "junkdb_repl", "mysql", "root", "sys", "information_schema", "performance_schema"}, d.Name) {
+		return errors.New("nazwa bazy: małe litery, cyfry i _, do 31 znaków, bez nazw zajętych przez silnik")
+	}
+	if d.Engine != "postgres" && d.Engine != "mariadb" {
+		return errors.New("silnik to postgres albo mariadb")
 	}
 	if n.cfg.Role != "data" {
 		return errors.New("świadek nie ma klucza haseł; utwórz bazę z serwera z danymi")
@@ -569,28 +602,32 @@ func (n *Node) CreateDB(name string, port int, members []string, safe bool) erro
 	n.mu.Lock()
 	s := n.view
 	n.mu.Unlock()
-	if _, ok := s.DBs[name]; ok {
+	if _, ok := s.DBs[d.Name]; ok {
 		return errors.New("taka baza już istnieje")
 	}
-	for _, d := range s.DBs {
-		for _, p := range []int{port, port + 1} {
-			if p == d.Port || p == d.ReadPort {
-				return fmt.Errorf("port %d zajmuje baza %s", p, d.Name)
+	d.ReadPort = d.Port + 1
+	if d.Port < 1024 || d.ReadPort > 65535 {
+		return errors.New("port musi być między 1024 a 65534")
+	}
+	for _, x := range s.DBs {
+		for _, p := range []int{d.Port, d.ReadPort} {
+			if p == x.Port || p == x.ReadPort {
+				return fmt.Errorf("port %d zajmuje baza %s", p, x.Name)
 			}
 		}
 	}
-	if len(members) == 0 {
+	if len(d.Members) == 0 {
 		return errors.New("wybierz co najmniej jeden serwer")
 	}
-	for _, m := range members {
+	for _, m := range d.Members {
 		if s.Nodes[m].Role != "data" {
 			return fmt.Errorf("serwer %.8s nie trzyma danych", m)
 		}
 	}
-	sec, err := seal(n.cfg.DataKey, name, pg.Secret{Super: hexed(24), Repl: hexed(24), App: hexed(16)})
-	if err != nil {
+	var err error
+	if d.Secret, err = seal(n.cfg.DataKey, d.Name, sec); err != nil {
 		return err
 	}
-	return n.apply(state.Cmd{Op: "db", DB: &state.DB{Name: name, Engine: "postgres", Port: port, ReadPort: port + 1,
-		Members: members, Primary: members[0], Safe: safe, Secret: sec}})
+	d.Primary = d.Members[0]
+	return n.apply(state.Cmd{Op: "db", DB: &d})
 }

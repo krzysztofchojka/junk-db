@@ -2,9 +2,11 @@ package node
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,7 +18,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
+	_ "github.com/go-sql-driver/mysql"
+	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 // Prawdziwe procesy i prawdziwy PostgreSQL. Wymaga JDB_PG_BIN (i ewentualnie JDB_PG_LIB).
@@ -71,9 +74,31 @@ func (p *proc) start() {
 	f.Close()
 }
 
+func isMaria() bool { return os.Getenv("JDB_ENGINE") == "mariadb" }
+
+// dial zamienia adres z polecenia url na połączenie database/sql.
+func dial(u string) *sql.DB {
+	name := "pgx"
+	if isMaria() {
+		x, _ := url.Parse(u)
+		pw, _ := x.User.Password()
+		name, u = "mysql", fmt.Sprintf("%s:%s@tcp(%s)%s?interpolateParams=true", x.User.Username(), pw, x.Host, x.Path)
+	}
+	d, err := sql.Open(name, u)
+	if err != nil {
+		panic(err)
+	}
+	d.SetMaxOpenConns(1)
+	return d
+}
+
 // postmaster sprawdza katalog procesu: numer ze starego pliku mógł już trafić do cudzego programu.
 func (p *proc) postmaster() int {
-	b, _ := os.ReadFile(filepath.Join(p.dir, "db/app/data/postmaster.pid"))
+	f := "db/app/data/postmaster.pid"
+	if isMaria() {
+		f = "db/app/pid"
+	}
+	b, _ := os.ReadFile(filepath.Join(p.dir, f))
 	i, _ := strconv.Atoi(strings.SplitN(string(b), "\n", 2)[0])
 	if d, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", i)); err != nil || d != filepath.Join(p.dir, "db/app/data") {
 		return 0
@@ -124,23 +149,14 @@ func (w *writer) stat() (int, time.Time, time.Duration) {
 	return len(w.ok), w.last, w.gap
 }
 
-func (w *writer) run(ctx context.Context, url string, base int) {
-	var c *pgx.Conn
+func (w *writer) run(ctx context.Context, addr string, base int) {
+	c := dial(addr)
+	defer c.Close()
 	for i := base; ctx.Err() == nil; i++ {
 		q, cancel := context.WithTimeout(ctx, 25*time.Second)
-		var err error
-		if c == nil {
-			c, err = pgx.Connect(q, url)
-		}
-		if err == nil {
-			_, err = c.Exec(q, "insert into t values($1)", i)
-		}
+		_, err := c.ExecContext(q, fmt.Sprintf("insert into t values(%d)", i))
 		cancel()
 		if err != nil {
-			if c != nil {
-				c.Close(context.Background())
-				c = nil
-			}
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
@@ -153,9 +169,6 @@ func (w *writer) run(ctx context.Context, url string, base int) {
 		w.mu.Unlock()
 		time.Sleep(5 * time.Millisecond)
 	}
-	if c != nil {
-		c.Close(context.Background())
-	}
 }
 
 // Trzy niezależne sieci naraz, żeby całość trwała około minuty.
@@ -166,8 +179,11 @@ func TestChaosQuorum(t *testing.T) { t.Parallel(); chaos(t, "quorum") }
 var build sync.Once
 
 func chaos(t *testing.T, part string) {
-	pgbin := os.Getenv("JDB_PG_BIN")
-	if pgbin == "" {
+	pgbin, eng := os.Getenv("JDB_PG_BIN"), "postgres"
+	if isMaria() {
+		eng = "mariadb"
+	}
+	if pgbin == "" && !isMaria() {
 		t.Skip("brak JDB_PG_BIN")
 	}
 	root, err := os.MkdirTemp("", "jdb") // t.TempDir ma za długą ścieżkę dla gniazd
@@ -193,7 +209,10 @@ func chaos(t *testing.T, part string) {
 				b, _ := os.ReadFile(p.dir + ".log")
 				t.Logf("=== %s\n%s", p.name, b)
 				b, _ = os.ReadFile(filepath.Join(p.dir, "db/app/pg.log"))
-				t.Logf("=== %s pg\n%s", p.name, b[max(0, len(b)-3000):])
+				if isMaria() {
+					b, _ = os.ReadFile(filepath.Join(p.dir, "db/app/maria.log"))
+				}
+				t.Logf("=== %s silnik\n%s", p.name, b[max(0, len(b)-3000):])
 			}
 		}
 		os.RemoveAll(root)
@@ -202,7 +221,7 @@ func chaos(t *testing.T, part string) {
 		p := &proc{t: t, dir: filepath.Join(root, name), name: name}
 		ps[name] = p
 		l := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-		a := []string{"-name", name, "-listen", l, "-pg-bin", pgbin, "-pg-lib", os.Getenv("JDB_PG_LIB")}
+		a := []string{"-name", name, "-listen", l, "-pg-bin", pgbin, "-pg-lib", os.Getenv("JDB_PG_LIB"), "-maria", os.Getenv("JDB_MARIA")}
 		if name == "b" { // jedna maszyna, więc porty baz nie mogą się pokrywać
 			a = append(a, "-port-shift", "10")
 		}
@@ -228,7 +247,7 @@ func chaos(t *testing.T, part string) {
 	b, w := ps["b"], ps["w"]
 
 	port := freePort(t)
-	sh(t, a.dir, "create", "-port", fmt.Sprint(port), "app", "a,b")
+	sh(t, a.dir, "create", "-engine", eng, "-port", fmt.Sprint(port), "app", "a,b")
 	full := func() bool { d := a.status().State.DBs["app"]; return d.Sync != "" }
 	fullAny := func() bool {
 		for _, p := range ps {
@@ -246,18 +265,15 @@ func chaos(t *testing.T, part string) {
 
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
-	url := func(p *proc) string {
+	addr := func(p *proc) string {
 		return strings.Split(sh(t, p.dir, "url", "app"), "\n")[0]
 	}
-	ua, ub := url(a), url(b)
-	c, err := pgx.Connect(ctx, ua)
-	if err != nil {
+	ua, ub := addr(a), addr(b)
+	c := dial(ua)
+	if _, err := c.ExecContext(ctx, "create table t(i int primary key)"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Exec(ctx, "create table t(i int primary key)"); err != nil {
-		t.Fatal(err)
-	}
-	c.Close(ctx)
+	c.Close()
 	// Dwie aplikacje, po jednej na serwer; razem mają zapisywać mimo każdej awarii.
 	wa, wb := &writer{ok: map[int]bool{}}, &writer{ok: map[int]bool{}}
 	var wg sync.WaitGroup
@@ -342,14 +358,21 @@ func chaos(t *testing.T, part string) {
 	stop()
 	wg.Wait()
 	verify := func(u, where string) {
-		c, err := pgx.Connect(context.Background(), u)
+		c := dial(u)
+		defer c.Close()
+		rows, err := c.Query("select i from t")
 		if err != nil {
 			t.Fatal(where, err)
 		}
-		defer c.Close(context.Background())
-		rows, _ := c.Query(context.Background(), "select i from t")
-		l, err := pgx.CollectRows(rows, pgx.RowTo[int])
-		if err != nil {
+		var l []int
+		for rows.Next() {
+			var i int
+			if err := rows.Scan(&i); err != nil {
+				t.Fatal(where, err)
+			}
+			l = append(l, i)
+		}
+		if err := rows.Err(); err != nil {
 			t.Fatal(where, err)
 		}
 		have := map[int]bool{}
@@ -370,6 +393,15 @@ func chaos(t *testing.T, part string) {
 		}
 	}
 	verify(ua, "główny")
+	if part == "quorum" { // kopia zapasowa i odtworzenie jako druga baza
+		sh(t, a.dir, "backup-to", "-keep", "2", "dir:"+filepath.Join(root, "kopie"))
+		name := sh(t, b.dir, "backup", "app") // b prosi głównego, kimkolwiek jest
+		port2 := freePort(t)
+		sh(t, a.dir, "restore", "-port", fmt.Sprint(port2), name, "druga", "a,b")
+		at := wait(t, "pełna kopia odtworzonej bazy", 90*time.Second, func() bool { return a.status().State.DBs["druga"].Sync != "" })
+		t.Logf("kopia %s odtworzona w %v", name, at.Round(time.Second))
+		verify(strings.Split(sh(t, a.dir, "url", "druga"), "\n")[0], "odtworzona")
+	}
 	time.Sleep(time.Second)
 	for _, p := range []*proc{a, b} { // port odczytu na każdym serwerze
 		verify(strings.Split(sh(t, p.dir, "url", "app"), "\n")[1], "odczyt "+p.name)

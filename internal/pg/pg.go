@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,21 +14,17 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-)
 
-type Secret struct {
-	Super string `json:"super"`
-	Repl  string `json:"repl"`
-	App   string `json:"app"`
-}
+	"junkdb/internal/engine"
+)
 
 type PG struct {
 	Bin, Lib string // katalog programów i ewentualnych bibliotek
 	Dir      string // tu leżą data, sock i pg.log
-	Name     string // nazwa grupy = baza i użytkownik aplikacji
 	Node     string // nazwa kopii widoczna dla głównego
 	Port     int    // lokalny port główny, którym kopia pobiera zmiany
-	Sec      Secret
+	Base     string // baza i użytkownik aplikacji
+	Sec      engine.Secret
 }
 
 func (p *PG) data() string { return filepath.Join(p.Dir, "data") }
@@ -138,7 +135,7 @@ func (p *PG) Init(ctx context.Context) error {
 		return err
 	}
 	return p.with(ctx, "postgres", func(c *pgx.Conn) error {
-		app := pgx.Identifier{p.Name}.Sanitize()
+		app := pgx.Identifier{p.Base}.Sanitize()
 		for _, q := range []string{ // hasła są szesnastkowe, więc bez cudzysłowów w środku
 			"create role junkdb_repl login replication password '" + p.Sec.Repl + "'",
 			"create role " + app + " login password '" + p.Sec.App + "'",
@@ -247,22 +244,7 @@ func (p *PG) with(ctx context.Context, db string, f func(*pgx.Conn) error) error
 	return f(c)
 }
 
-type Replica struct {
-	Name      string
-	Streaming bool
-	Sync      bool
-	Lag       int64
-}
-
-type Status struct {
-	Standby   bool
-	LSN       int64
-	Receiving bool   // kopia dostaje zmiany na bieżąco
-	Sync      string // obowiązujące synchronous_standby_names
-	Replicas  []Replica
-}
-
-func (p *PG) Status(ctx context.Context) (s Status, err error) {
+func (p *PG) Status(ctx context.Context) (s engine.Status, err error) {
 	err = p.with(ctx, "postgres", func(c *pgx.Conn) error {
 		if err := c.QueryRow(ctx, `select pg_is_in_recovery(),
 			(case when pg_is_in_recovery() then greatest(pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()) else pg_current_wal_lsn() end - '0/0')::bigint,
@@ -275,8 +257,47 @@ func (p *PG) Status(ctx context.Context) (s Status, err error) {
 		if err != nil {
 			return err
 		}
-		s.Replicas, err = pgx.CollectRows(r, pgx.RowToStructByPos[Replica])
+		s.Replicas, err = pgx.CollectRows(r, pgx.RowToStructByPos[engine.Replica])
 		return err
 	})
 	return
+}
+
+func (p *PG) Follow(context.Context, bool) error { return nil } // wybiera główny
+
+// Backup: spójny tar działającej bazy razem z dziennikiem potrzebnym do startu.
+func (p *PG) Backup(ctx context.Context, w io.Writer) error {
+	c := exec.CommandContext(ctx, filepath.Join(p.Bin, "pg_basebackup"), "-h", filepath.Dir(p.Sock()), "-p", "5432", "-U", "junkdb_repl", "-D", "-", "-F", "tar", "-X", "fetch", "-c", "fast")
+	q := *p
+	q.Sec.Super = p.Sec.Repl
+	c.Env, c.Stdout = q.env(), w
+	var e strings.Builder
+	c.Stderr = &e
+	if err := c.Run(); err != nil {
+		return fmt.Errorf("pg_basebackup: %w: %s", err, strings.TrimSpace(e.String()))
+	}
+	return nil
+}
+
+func (p *PG) Restore(ctx context.Context, r io.Reader) error {
+	if err := os.MkdirAll(filepath.Dir(p.Sock()), 0o700); err != nil {
+		return err
+	}
+	n := p.data() + ".new"
+	if err := os.RemoveAll(n); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(n, 0o700); err != nil {
+		return err
+	}
+	c := exec.CommandContext(ctx, "tar", "-xf", "-", "-C", n)
+	c.Stdin = r
+	if o, err := c.CombinedOutput(); err != nil {
+		return fmt.Errorf("rozpakowanie: %w: %.300s", err, o)
+	}
+	if !exists(filepath.Join(n, "backup_label")) {
+		return errors.New("niepełna kopia zapasowa")
+	}
+	os.Remove(filepath.Join(n, "standby.signal"))
+	return os.Rename(n, p.data())
 }

@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"text/tabwriter"
 
+	"junkdb/internal/backup"
 	"junkdb/internal/mesh"
 	"junkdb/internal/node"
 )
@@ -27,9 +28,16 @@ const usage = `junk-db KATALOG POLECENIE
   run                                                   praca (usługa)
   invite data|witness                                   zaproszenie, ważne godzinę
   status
-  create [-port P] [-fast] BAZA SERWER[,SERWER…]        pierwszy będzie główny
+  create [-engine mariadb] [-port P] [-fast] BAZA SERWER[,SERWER…]        pierwszy będzie główny
   url    BAZA                                           adresy: główny i odczyt
   switch BAZA SERWER                                    planowane przełączenie
+
+  backup-to [-keep N] ADRES                             miejsce na kopie: https://serwer/bucket albo
+                                                        dir:/folder; klucz i sekret S3 ze stdin
+  backup BAZA                                           kopia teraz (co dobę robi się sama)
+  backups                                               lista kopii
+  restore [-port P] KOPIA NOWA_NAZWA SERWER[,SERWER…]   odtwarza jako nową bazę
+  rescue                                                klucz ratunkowy: bez niego kopie są bezużyteczne
 `
 
 func main() {
@@ -69,6 +77,7 @@ func cmd(dir, name string, args []string) error {
 		fs.StringVar(&c.Addr, "addr", "", "adres dla innych serwerów; pusty za NAT-em")
 		fs.StringVar(&c.PgBin, "pg-bin", "", "katalog programów PostgreSQL")
 		fs.StringVar(&c.PgLib, "pg-lib", "", "katalog bibliotek PostgreSQL")
+		fs.StringVar(&c.Maria, "maria", "", "katalog MariaDB (domyślnie /opt/junk-db/maria)")
 		fs.IntVar(&c.Shift, "port-shift", 0, "przesunięcie lokalnych portów baz")
 		fs.Parse(args)
 		if c.Name == "" {
@@ -120,10 +129,36 @@ func cmd(dir, name string, args []string) error {
 		}
 	case "create":
 		port := fs.Int("port", 15432, "port główny; następny służy do odczytu")
+		eng := fs.String("engine", "postgres", "postgres albo mariadb")
 		fast := fs.Bool("fast", false, "nie czekaj na kopię: szybciej, awaria może zabrać ostatnie sekundy")
 		fs.Parse(args)
 		if fs.NArg() == 2 {
-			return ask(node.Req{Cmd: name, Name: fs.Arg(0), Members: strings.Split(fs.Arg(1), ","), Port: *port, Safe: !*fast})
+			return ask(node.Req{Cmd: name, Engine: *eng, Name: fs.Arg(0), Members: strings.Split(fs.Arg(1), ","), Port: *port, Safe: !*fast})
+		}
+	case "restore":
+		port := fs.Int("port", 15432, "port główny")
+		fs.Parse(args)
+		if fs.NArg() == 3 {
+			return ask(node.Req{Cmd: name, From: fs.Arg(0), Name: fs.Arg(1), Members: strings.Split(fs.Arg(2), ","), Port: *port})
+		}
+	case "backup-to":
+		keep := fs.Int("keep", 14, "ile ostatnich kopii każdej bazy zostawić")
+		fs.Parse(args)
+		if fs.NArg() == 1 {
+			t := backup.Target{URL: fs.Arg(0), Keep: *keep}
+			if !strings.HasPrefix(t.URL, "dir:") {
+				fmt.Fprintln(os.Stderr, "Podaj klucz S3, a w drugiej linii sekret:")
+				if _, err := fmt.Scan(&t.Key, &t.Secret); err != nil {
+					return err
+				}
+			}
+			return ask(node.Req{Cmd: name, Target: t})
+		}
+	case "backups", "rescue":
+		return ask(node.Req{Cmd: name})
+	case "backup":
+		if len(args) == 1 {
+			return ask(node.Req{Cmd: name, Name: args[0]})
 		}
 	case "url":
 		if len(args) == 1 {
@@ -167,6 +202,9 @@ func show(t string) error {
 		for name, d := range x.DBs {
 			if d.Error != "" {
 				fmt.Printf("\nUwaga: %s na %s: %s\n", name, who(id), d.Error)
+			}
+			if d.Backup != "" {
+				fmt.Printf("\nUwaga: kopia zapasowa %s nieudana: %s\n", name, d.Backup)
 			}
 		}
 	}
