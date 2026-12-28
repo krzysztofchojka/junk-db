@@ -20,6 +20,7 @@ import (
 // DB to jedna grupa baz: własny proces silnika na każdym z Members.
 type DB struct {
 	Name     string   `json:"name"`
+	ID       string   `json:"id,omitempty"` // odróżnia bazę od usuniętej o tej samej nazwie
 	Engine   string   `json:"engine"`
 	Port     int      `json:"port"`      // główny: zapis i świeży odczyt
 	ReadPort int      `json:"read_port"` // szybki odczyt z najbliższej kopii
@@ -38,6 +39,14 @@ type DB struct {
 	Rev    uint64 `json:"rev"`
 }
 
+// Folder na dane: nowa baza nigdy nie trafi na dane usuniętej.
+func (d DB) Folder() string {
+	if d.ID == "" {
+		return d.Name
+	}
+	return d.Name + "." + d.ID
+}
+
 func (d DB) User() string {
 	if d.Base != "" {
 		return d.Base
@@ -50,6 +59,15 @@ type State struct {
 	DBs    map[string]DB        `json:"dbs"`
 	Backup []byte               `json:"backup,omitempty"` // miejsce na kopie, zaszyfrowane
 	Tokens map[string]Token     `json:"tokens"`           // skrót sekretu → zaproszenie
+	Users  map[string]User      `json:"users,omitempty"`
+	Site   string               `json:"site,omitempty"` // wspólny adres panelu
+}
+
+// User: konto panelu, zaszyfrowane przed świadkami.
+type User struct {
+	Name string `json:"name"`
+	Data []byte `json:"data"` // puste = usuń
+	Rev  uint64 `json:"rev"`
 }
 
 type Token struct {
@@ -64,6 +82,8 @@ type Cmd struct {
 	Hash  string     `json:"hash,omitempty"`
 	Token *Token     `json:"token,omitempty"`
 	Raw   []byte     `json:"raw,omitempty"`
+	User  *User      `json:"user,omitempty"` // Rev musi być równe obecnemu
+	Text  string     `json:"text,omitempty"`
 	Now   time.Time  `json:"now,omitzero"`
 }
 
@@ -77,13 +97,13 @@ type FSM struct {
 }
 
 func NewFSM() *FSM {
-	return &FSM{s: State{Nodes: map[string]mesh.Peer{}, DBs: map[string]DB{}, Tokens: map[string]Token{}}}
+	return &FSM{s: State{Nodes: map[string]mesh.Peer{}, DBs: map[string]DB{}, Tokens: map[string]Token{}, Users: map[string]User{}}}
 }
 
 func (f *FSM) Get() State {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	s := State{Backup: f.s.Backup, Nodes: maps.Clone(f.s.Nodes), DBs: maps.Clone(f.s.DBs), Tokens: maps.Clone(f.s.Tokens)}
+	s := State{Site: f.s.Site, Users: maps.Clone(f.s.Users), Backup: f.s.Backup, Nodes: maps.Clone(f.s.Nodes), DBs: maps.Clone(f.s.DBs), Tokens: maps.Clone(f.s.Tokens)}
 	for k, d := range s.DBs {
 		d.Members = slices.Clone(d.Members)
 		s.DBs[k] = d
@@ -121,6 +141,24 @@ func (f *FSM) Apply(l *raft.Log) any {
 		d := *c.DB
 		d.Rev++
 		f.s.DBs[d.Name] = d
+	case "drop":
+		if d, ok := f.s.DBs[c.DB.Name]; !ok || d.ID != c.DB.ID {
+			return ErrRev
+		}
+		delete(f.s.DBs, c.DB.Name)
+	case "user":
+		if f.s.Users[c.User.Name].Rev != c.User.Rev {
+			return errors.New("konto zmieniło się w międzyczasie, spróbuj jeszcze raz")
+		}
+		if len(c.User.Data) == 0 {
+			delete(f.s.Users, c.User.Name)
+			break
+		}
+		u := *c.User
+		u.Rev++
+		f.s.Users[u.Name] = u
+	case "site":
+		f.s.Site = c.Text
 	default:
 		return errors.New("nieznana zmiana: " + c.Op)
 	}
@@ -147,6 +185,9 @@ func (f *FSM) Restore(r io.ReadCloser) error {
 	n := NewFSM()
 	if err := json.NewDecoder(r).Decode(&n.s); err != nil {
 		return err
+	}
+	if n.s.Users == nil { // zapis sprzed kont
+		n.s.Users = map[string]User{}
 	}
 	f.mu.Lock()
 	f.s = n.s

@@ -94,13 +94,17 @@ func dial(u string) *sql.DB {
 
 // postmaster sprawdza katalog procesu: numer ze starego pliku mógł już trafić do cudzego programu.
 func (p *proc) postmaster() int {
-	f := "db/app/data/postmaster.pid"
-	if isMaria() {
-		f = "db/app/pid"
+	l, _ := filepath.Glob(filepath.Join(p.dir, "db/app*"))
+	if len(l) == 0 {
+		return 0
 	}
-	b, _ := os.ReadFile(filepath.Join(p.dir, f))
+	f := "data/postmaster.pid"
+	if isMaria() {
+		f = "pid"
+	}
+	b, _ := os.ReadFile(filepath.Join(l[0], f))
 	i, _ := strconv.Atoi(strings.SplitN(string(b), "\n", 2)[0])
-	if d, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", i)); err != nil || d != filepath.Join(p.dir, "db/app/data") {
+	if d, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", i)); err != nil || d != filepath.Join(l[0], "data") {
 		return 0
 	}
 	return i
@@ -208,11 +212,19 @@ func chaos(t *testing.T, part string) {
 			if t.Failed() {
 				b, _ := os.ReadFile(p.dir + ".log")
 				t.Logf("=== %s\n%s", p.name, b)
-				b, _ = os.ReadFile(filepath.Join(p.dir, "db/app/pg.log"))
-				if isMaria() {
-					b, _ = os.ReadFile(filepath.Join(p.dir, "db/app/maria.log"))
+				b = nil
+				if l, _ := filepath.Glob(filepath.Join(p.dir, "db/app*/*.log")); len(l) > 0 {
+					b, _ = os.ReadFile(l[0])
 				}
 				t.Logf("=== %s silnik\n%s", p.name, b[max(0, len(b)-3000):])
+			}
+		}
+		l, _ := filepath.Glob("/proc/[0-9]*/cmdline") // silniki przeżywają zabity program
+		for _, f := range l {
+			if b, _ := os.ReadFile(f); strings.Contains(string(b), root+"/") {
+				if i, _ := strconv.Atoi(strings.Split(f, "/")[2]); i > 1 && i != os.Getpid() {
+					syscall.Kill(i, syscall.SIGKILL)
+				}
 			}
 		}
 		os.RemoveAll(root)
@@ -405,6 +417,38 @@ func chaos(t *testing.T, part string) {
 	time.Sleep(time.Second)
 	for _, p := range []*proc{a, b} { // port odczytu na każdym serwerze
 		verify(strings.Split(sh(t, p.dir, "url", "app"), "\n")[1], "odczyt "+p.name)
+	}
+	if part == "freeze" { // mniej kopii, znów dwie, a na koniec usunięcie i nowa baza o tej samej nazwie
+		p := primary()
+		o, _ := other(p)
+		if out, err := exec.Command(bin, p.dir, "members", "app", o.name).CombinedOutput(); err == nil {
+			t.Fatalf("odebrano bazę głównemu: %s", out)
+		}
+		trash := func(p *proc) int { l, _ := filepath.Glob(filepath.Join(p.dir, "kosz/app*")); return len(l) }
+		sh(t, p.dir, "members", "app", p.name)
+		wait(t, "kopia w koszu", 30*time.Second, func() bool { return trash(o) == 1 })
+		c := dial(addr(o))
+		if _, err := c.Exec("insert into t values(-1)"); err != nil { // zapis nie może już czekać na odjętą kopię
+			t.Fatal(err)
+		}
+		c.Close()
+		sh(t, p.dir, "members", "app", p.name+","+o.name)
+		wait(t, "kopia wróciła", 60*time.Second, fullAny)
+		cmd := exec.Command(bin, p.dir, "delete", "app")
+		cmd.Stdin = strings.NewReader("app\n")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+		wait(t, "obie w koszu", 40*time.Second, func() bool { return trash(o) == 2 && trash(p) == 1 })
+		sh(t, p.dir, "create", "-engine", eng, "-port", fmt.Sprint(port), "app", "a,b")
+		time.Sleep(3 * time.Second)
+		wait(t, "nowa baza o tej samej nazwie", 60*time.Second, fullAny)
+		c = dial(addr(o))
+		if _, err := c.Exec("create table t(i int primary key)"); err != nil {
+			t.Fatalf("nowa baza nie jest pusta: %v", err)
+		}
+		c.Close()
+		t.Logf("kopia odjęta, dodana, baza usunięta i utworzona od nowa")
 	}
 	for _, p := range ps {
 		if l, _ := os.ReadFile(p.dir + ".log"); strings.Contains(string(l), "DATA RACE") {

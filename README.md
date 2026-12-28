@@ -12,6 +12,25 @@
 - Serwery łączą się tunelem HTTP z wzajemnym TLS 1.3 i przypiętymi kluczami. Przechodzi przez nginx na 443 i działa na dowolnym porcie. Serwery bez wspólnego połączenia rozmawiają przez trzeci, który widzi tylko szyfrogram.
 - Silniki leżą w `/opt/junk-db` i słuchają tylko na prywatnych gniazdach. Baz z systemu junk-db nie rusza.
 
+## Panel
+
+Każdy serwer z danymi podaje panel pod własnym adresem. Konto zakładasz na dowolnym z nich:
+
+```
+jdb user ania          # wypisze hasło; to samo polecenie nadaje nowe, gdy je zgubisz
+```
+
+Panel otwieraj przez `https://`. Bez szyfrowania logowanie działa tylko z sieci prywatnej. W zakładce Konto dodasz passkey i możesz wyłączyć logowanie samym hasłem. Każde konto ma pełny dostęp.
+
+Wspólny adres, który przeżyje awarię serwerów, daje statyczna strona na Cloudflare. Przeglądarka łączy się z niej wprost z najszybszym działającym serwerem, dlatego adresy serwerów muszą być poddomenami adresu strony (np. `s1.db.example.com` dla `db.example.com`):
+
+```
+jdb site https://db.example.com
+CLOUDFLARE_API_TOKEN=… deploy/cloudflare/deploy.sh https://s1.db.example.com
+```
+
+Usunięta baza i odjęte kopie leżą jeszcze tydzień w `/var/lib/junk-db/kosz`.
+
 ## Instalacja (Ubuntu, Debian; amd64, arm64)
 
 ```sh

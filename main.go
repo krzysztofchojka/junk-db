@@ -31,6 +31,12 @@ const usage = `junk-db KATALOG POLECENIE
   create [-engine mariadb] [-port P] [-fast] BAZA SERWER[,SERWER…]        pierwszy będzie główny
   url    BAZA                                           adresy: główny i odczyt
   switch BAZA SERWER                                    planowane przełączenie
+  members BAZA SERWER[,SERWER…]                         które serwery trzymają kopię
+  delete BAZA                                           usuwa bazę; dane leżą jeszcze tydzień w koszu
+
+  user   NAZWA                                          konto panelu: nowe albo nowe hasło
+  user-delete NAZWA
+  site   https://DOMENA                                 wspólny adres panelu
 
   backup-to [-keep N] ADRES                             miejsce na kopie: panel junk-cloud lub S3
                                                         (https://adres/bucket) albo dir:/folder; klucz i sekret S3 ze stdin
@@ -101,6 +107,7 @@ func cmd(dir, name string, args []string) error {
 		}
 		return c.Save(file)
 	case "run":
+		node.Version = version
 		c, err := node.Load(file)
 		if err != nil {
 			return err
@@ -128,7 +135,7 @@ func cmd(dir, name string, args []string) error {
 			return ask(node.Req{Cmd: name, Role: args[0]})
 		}
 	case "create":
-		port := fs.Int("port", 15432, "port główny; następny służy do odczytu")
+		port := fs.Int("port", 0, "port główny; następny służy do odczytu; 0 = pierwszy wolny")
 		eng := fs.String("engine", "postgres", "postgres albo mariadb")
 		fast := fs.Bool("fast", false, "nie czekaj na kopię: szybciej, awaria może zabrać ostatnie sekundy")
 		fs.Parse(args)
@@ -136,7 +143,7 @@ func cmd(dir, name string, args []string) error {
 			return ask(node.Req{Cmd: name, Engine: *eng, Name: fs.Arg(0), Members: strings.Split(fs.Arg(1), ","), Port: *port, Safe: !*fast})
 		}
 	case "restore":
-		port := fs.Int("port", 15432, "port główny")
+		port := fs.Int("port", 0, "port główny; 0 = pierwszy wolny")
 		fs.Parse(args)
 		if fs.NArg() == 3 {
 			return ask(node.Req{Cmd: name, From: fs.Arg(0), Name: fs.Arg(1), Members: strings.Split(fs.Arg(2), ","), Port: *port})
@@ -163,6 +170,23 @@ func cmd(dir, name string, args []string) error {
 	case "url":
 		if len(args) == 1 {
 			return ask(node.Req{Cmd: name, Name: args[0]})
+		}
+	case "delete":
+		if len(args) == 1 {
+			fmt.Fprintf(os.Stderr, "Usunie bazę %s ze wszystkich serwerów. Przepisz jej nazwę:\n", args[0])
+			var again string
+			if fmt.Scan(&again); again != args[0] {
+				return fmt.Errorf("nazwa się nie zgadza, nic nie usunięto")
+			}
+			return ask(node.Req{Cmd: "drop", Name: args[0]})
+		}
+	case "user", "user-delete", "site":
+		if len(args) == 1 {
+			return ask(node.Req{Cmd: name, Name: args[0]})
+		}
+	case "members":
+		if len(args) == 2 {
+			return ask(node.Req{Cmd: name, Name: args[0], Members: strings.Split(args[1], ",")})
 		}
 	case "switch":
 		if len(args) == 2 {

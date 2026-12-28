@@ -40,6 +40,9 @@ const (
 	tick     = time.Second
 )
 
+// Version ustawia program główny.
+var Version = "dev"
+
 type Config struct {
 	Name    string `json:"name"`
 	Seed    []byte `json:"seed"`
@@ -86,10 +89,12 @@ type DBStat struct {
 }
 
 type beat struct {
+	Ver string            `json:"ver,omitempty"`
 	DBs map[string]DBStat `json:"dbs"`
 }
 
 type NodeStat struct {
+	Ver  string            `json:"ver,omitempty"`
 	Seen time.Time         `json:"seen"`
 	DBs  map[string]DBStat `json:"dbs"`
 }
@@ -100,6 +105,7 @@ type reply struct {
 	Seen  map[string]NodeStat `json:"seen,omitempty"`
 	Key   []byte              `json:"key,omitempty"`
 	Text  string              `json:"text,omitempty"`
+	Now   time.Time           `json:"now,omitzero"` // zegar lidera, do liczenia wieku Seen
 }
 
 type Node struct {
@@ -218,13 +224,14 @@ func (n *Node) Run(ctx context.Context, bootstrap bool) error {
 	}
 	mux := http.NewServeMux()
 	mux.Handle(mesh.Path, n.mesh)
-	mux.HandleFunc("/-/ping", func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "ok\n") })
+	n.panel(mux)
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	go srv.Serve(l)
-	defer srv.Close()
 	if err := n.startRaft(bootstrap); err != nil {
+		l.Close()
 		return err
 	}
+	go srv.Serve(l)
+	defer srv.Close()
 	ctl, err := n.control()
 	if err != nil {
 		return err
@@ -233,6 +240,7 @@ func (n *Node) Run(ctx context.Context, bootstrap bool) error {
 	go n.mesh.Run(ctx)
 	go n.lead(ctx)
 	go n.nightly(ctx)
+	go n.tidy(ctx)
 	log.Printf("junk-db: serwer %s (%.8s) działa", n.cfg.Name, n.mesh.ID)
 	for ctx.Err() == nil {
 		n.beat()
@@ -382,7 +390,7 @@ func (n *Node) leader(from, kind string, d *json.Decoder) (r reply, err error) {
 		}
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		r.Seen = maps.Clone(n.seen)
+		r.Seen, r.Now = maps.Clone(n.seen), time.Now()
 		return
 	}
 	var b beat
@@ -402,16 +410,16 @@ func (n *Node) leader(from, kind string, d *json.Decoder) (r reply, err error) {
 	defer n.mu.Unlock()
 	// Zapis dzierżawy i odczyt stanu pod jedną blokadą: przełączenie robi to samo.
 	now := time.Now()
-	n.grant[from], n.seen[from] = now, NodeStat{now, b.DBs}
+	n.grant[from], n.seen[from] = now, NodeStat{b.Ver, now, b.DBs}
 	s := n.fsm.Get()
-	s.Tokens = nil
+	s.Tokens, s.Users = nil, nil
 	r.State, r.Seen = &s, maps.Clone(n.seen)
 	return
 }
 
 // beat prosi lidera o dzierżawę i bierze od niego aktualny stan.
 func (n *Node) beat() {
-	b := beat{DBs: map[string]DBStat{}}
+	b := beat{Ver: Version, DBs: map[string]DBStat{}}
 	n.mu.Lock()
 	for k, r := range n.runs {
 		b.DBs[k] = r.stat()
@@ -427,6 +435,9 @@ func (n *Node) beat() {
 		n.view, n.lease, n.others = *r.State, sent.Add(leaseTTL), r.Seen
 		n.mu.Unlock()
 		n.remember(r.State.Nodes)
+		if me := n.self(); r.State.Nodes[me.ID].ID != "" && r.State.Nodes[me.ID] != me { // zmieniony adres albo nazwa
+			n.apply(state.Cmd{Op: "node", Node: &me})
+		}
 	}
 	n.sync()
 }
@@ -605,6 +616,18 @@ func (n *Node) createDB(d state.DB, sec engine.Secret) error {
 	if _, ok := s.DBs[d.Name]; ok {
 		return errors.New("taka baza już istnieje")
 	}
+	if d.Port == 0 { // pierwszy wolny za innymi bazami
+		d.Port = map[string]int{"postgres": 15432, "mariadb": 13306}[d.Engine]
+		for again := true; again; {
+			again = false
+			for _, x := range s.DBs {
+				if d.Port+1 >= x.Port && d.Port <= x.ReadPort {
+					d.Port, again = x.ReadPort+1, true
+				}
+			}
+		}
+	}
+	d.ID = hexed(4)
 	d.ReadPort = d.Port + 1
 	if d.Port < 1024 || d.ReadPort > 65535 {
 		return errors.New("port musi być między 1024 a 65534")
@@ -630,4 +653,52 @@ func (n *Node) createDB(d state.DB, sec engine.Secret) error {
 	}
 	d.Primary = d.Members[0]
 	return n.apply(state.Cmd{Op: "db", DB: &d})
+}
+
+// change zmienia ustawienia bazy na prośbę człowieka. Główny sam zapisuje w tym
+// samym miejscu, więc przy zderzeniu czytamy stan od nowa i próbujemy jeszcze raz.
+func (n *Node) change(name string, f func(*state.DB) error) (err error) {
+	for range 8 {
+		d, ok := n.db(name)
+		if !ok {
+			return errors.New("nie ma takiej bazy")
+		}
+		if err = f(&d); err != nil {
+			return
+		}
+		if err = n.apply(state.Cmd{Op: "db", DB: &d}); err == nil || err.Error() != state.ErrRev.Error() {
+			return
+		}
+		time.Sleep(tick * 6 / 10)
+	}
+	return
+}
+
+// setMembers zmienia, które serwery trzymają kopię. Główny musi zostać.
+func (n *Node) setMembers(name string, ids []string) error {
+	nodes := n.peers()
+	var l []string
+	for _, id := range ids {
+		if !slices.ContainsFunc(nodes, func(p mesh.Peer) bool { return p.ID == id && p.Role == "data" }) {
+			return fmt.Errorf("serwer %.8s nie trzyma danych", id)
+		}
+		if !slices.Contains(l, id) {
+			l = append(l, id)
+		}
+	}
+	return n.change(name, func(d *state.DB) error {
+		if d.Move != "" {
+			return errors.New("trwa przełączanie, spróbuj za chwilę")
+		}
+		if !slices.Contains(l, d.Primary) {
+			return errors.New("na tym serwerze baza jest główna; najpierw przełącz ją na inny")
+		}
+		if d.Members = l; !slices.Contains(l, d.Sync) {
+			d.Sync = ""
+		}
+		if !slices.Contains(l, d.Cand) {
+			d.Cand = ""
+		}
+		return nil
+	})
 }

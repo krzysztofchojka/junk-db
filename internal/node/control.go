@@ -98,7 +98,7 @@ func (n *Node) do(q Req) (string, error) {
 	case "status":
 		_, id := n.raft.LeaderWithID()
 		s := Status{Leader: string(id), Leased: n.leased(), State: n.fsm.Get()}
-		s.State.Tokens = nil
+		s.State.Tokens, s.State.Users = nil, nil
 		if r, err := n.call("beat-view", struct{}{}); err == nil {
 			s.Seen = r.Seen
 		}
@@ -120,7 +120,7 @@ func (n *Node) do(q Req) (string, error) {
 		}
 		b, _ := json.Marshal(invite{n.cfg.Addr, n.mesh.ID, sec, q.Role})
 		return "jdb1." + base64.RawURLEncoding.EncodeToString(b), nil
-	case "create", "restore":
+	case "create", "restore", "members":
 		var ids []string
 		for _, m := range q.Members {
 			id, err := n.find(m)
@@ -129,11 +129,26 @@ func (n *Node) do(q Req) (string, error) {
 			}
 			ids = append(ids, id)
 		}
+		if q.Cmd == "members" {
+			return "", n.setMembers(q.Name, ids)
+		}
 		if q.Cmd == "restore" {
 			return "", n.restoreDB(q.From, q.Name, q.Port, ids)
 		}
 		return "", n.createDB(state.DB{Name: q.Name, Engine: q.Engine, Port: q.Port, Members: ids, Safe: q.Safe},
 			engine.Secret{Super: hexed(24), Repl: hexed(24), App: hexed(16)})
+	case "drop":
+		d, ok := n.db(q.Name)
+		if !ok {
+			return "", errors.New("nie ma takiej bazy")
+		}
+		return "", n.apply(state.Cmd{Op: "drop", DB: &d})
+	case "user":
+		return n.resetUser(q.Name)
+	case "user-delete":
+		return "", n.dropUser(q.Name)
+	case "site":
+		return "", n.setSite(q.Name)
 	case "backup-to":
 		return n.setTarget(q.Target)
 	case "backup":
@@ -192,15 +207,13 @@ func (n *Node) do(q Req) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		d, ok := n.db(q.Name)
-		if !ok {
-			return "", errors.New("nie ma takiej bazy")
-		}
-		if d.Sync != id {
-			return "", errors.New("ten serwer nie ma teraz kompletnej kopii")
-		}
-		d.Move = id
-		return "", n.apply(state.Cmd{Op: "db", DB: &d})
+		return "", n.change(q.Name, func(d *state.DB) error {
+			if d.Sync != id {
+				return errors.New("ten serwer nie ma teraz kompletnej kopii")
+			}
+			d.Move = id
+			return nil
+		})
 	}
 	return "", errors.New("nieznane polecenie")
 }

@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with: {go-version-file: go.mod}
-      - run: go vet ./... && go test ./internal/backup
+      - run: go vet ./... && go test ./...
       - run: make release && sudo dist/install.sh engine
       - run: CGO_ENABLED=0 go test -c -o dist/chaos.test ./internal/node && cp test/many.sh dist/
       - run: dist/many.sh ${{ matrix.engine }}:Power ${{ matrix.engine }}:Freeze ${{ matrix.engine }}:Quorum

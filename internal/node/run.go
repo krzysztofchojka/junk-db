@@ -3,8 +3,10 @@ package node
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -28,6 +31,8 @@ import (
 type run struct {
 	n    *Node
 	name string
+	id   string
+	dir  string
 	pg   engine.Engine
 
 	open  atomic.Bool // główny z ważnymi ustawieniami: wolno przyjmować połączenia
@@ -42,9 +47,16 @@ type run struct {
 	target   int64     // zmiana, którą kandydat na pełną kopię musi mieć
 	idle     time.Time // od kiedy ta kopia nic nie dostaje
 	stopping bool
+	gone     bool       // baza usunięta, trwa sprzątanie; pod n.mu
 	saving   sync.Mutex // trwa kopia zapasowa
 	busy     sync.Mutex // trzyma je krok w toku
 	lis      []net.Listener
+}
+
+// db: stan tej bazy, a nie innej, która dostała nazwę po usuniętej.
+func (r *run) db() (state.DB, bool) {
+	d, ok := r.n.db(r.name)
+	return d, ok && d.ID == r.id
 }
 
 func (r *run) stat() DBStat { r.mu.Lock(); defer r.mu.Unlock(); return r.st }
@@ -56,6 +68,21 @@ func (n *Node) sync() {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	for name, r := range n.runs {
+		if d, ok := n.view.DBs[name]; (ok && d.ID == r.id) || r.gone || !time.Now().Before(n.lease) {
+			continue
+		}
+		r.gone = true
+		go func() {
+			log.Printf("%s: baza usunięta z sieci", name)
+			r.shutdown()
+			n.trash(r.dir)
+			n.mu.Lock()
+			delete(n.runs, name)
+			n.mu.Unlock()
+		}()
+	}
+	maps.DeleteFunc(n.bad, func(name, _ string) bool { _, ok := n.view.DBs[name]; return !ok })
 	for name, d := range n.view.DBs {
 		if n.runs[name] != nil {
 			continue
@@ -65,8 +92,8 @@ func (n *Node) sync() {
 			log.Printf("%s: %v", name, err)
 			continue
 		}
-		dir := filepath.Join(n.cfg.Dir, "db", name)
-		r := &run{n: n, name: name}
+		dir := filepath.Join(n.cfg.Dir, "db", d.Folder())
+		r := &run{n: n, name: name, id: d.ID, dir: dir}
 		feed, err := r.feed()
 		if err != nil {
 			log.Printf("%s: %v", name, err)
@@ -127,7 +154,7 @@ func (r *run) loop() {
 func (r *run) guard() {
 	for {
 		time.Sleep(100 * time.Millisecond)
-		if d, _ := r.n.db(r.name); r.open.Load() && (!r.n.leased() || d.Primary != r.n.mesh.ID) {
+		if d, _ := r.db(); r.open.Load() && (!r.n.leased() || d.Primary != r.n.mesh.ID) {
 			r.fence()
 		}
 		r.mu.Lock()
@@ -171,16 +198,85 @@ func (r *run) note(up, primary bool, s engine.Status) {
 }
 
 func (r *run) step() error {
-	d, ok := r.n.db(r.name)
+	d, ok := r.db()
 	me := r.n.mesh.ID
-	if !ok || !slices.Contains(d.Members, me) {
+	if !ok {
 		return nil
+	}
+	if !slices.Contains(d.Members, me) {
+		return r.leave()
 	}
 	ctx := context.Background()
 	if d.Primary == me {
 		return r.asPrimary(ctx, d)
 	}
 	return r.asReplica(ctx, d)
+}
+
+// leave: ten serwer nie ma już trzymać kopii.
+func (r *run) leave() error {
+	if !r.pg.HasData() || !r.n.leased() {
+		return nil
+	}
+	r.read.Store(false)
+	r.fence()
+	r.note(false, false, engine.Status{})
+	if r.pg.Running() {
+		if err := r.pg.Stop("fast"); err != nil {
+			return err
+		}
+	}
+	log.Printf("%s: ten serwer nie trzyma już kopii", r.name)
+	return r.n.trash(r.dir)
+}
+
+// trash odkłada dane na tydzień, na wypadek pomyłki.
+func (n *Node) trash(dir string) error {
+	t := filepath.Join(n.cfg.Dir, "kosz")
+	if err := os.MkdirAll(t, 0o700); err != nil {
+		return err
+	}
+	err := os.Rename(dir, filepath.Join(t, filepath.Base(dir)+"-"+time.Now().UTC().Format(stamp)))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// tidy odkłada foldery baz usuniętych, gdy ten serwer nie działał, i czyści kosz.
+func (n *Node) tidy(ctx context.Context) {
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Minute):
+		}
+		if n.leased() && n.cfg.Role == "data" {
+			keep := map[string]bool{}
+			n.mu.Lock()
+			for _, d := range n.view.DBs {
+				keep[d.Folder()] = true
+			}
+			for _, r := range n.runs {
+				keep[filepath.Base(r.dir)] = true
+			}
+			n.mu.Unlock()
+			l, _ := os.ReadDir(filepath.Join(n.cfg.Dir, "db"))
+			for _, e := range l {
+				if !keep[e.Name()] {
+					log.Printf("%s: folder usuniętej bazy przenoszę do kosza", e.Name())
+					n.trash(filepath.Join(n.cfg.Dir, "db", e.Name()))
+				}
+			}
+		}
+		l, _ := os.ReadDir(filepath.Join(n.cfg.Dir, "kosz"))
+		for _, e := range l {
+			at := e.Name()[max(0, len(e.Name())-len(stamp)):]
+			if t, err := time.Parse(stamp, at); err == nil && time.Since(t) > 7*24*time.Hour {
+				os.RemoveAll(filepath.Join(n.cfg.Dir, "kosz", e.Name()))
+			}
+		}
+	}
 }
 
 func (r *run) asPrimary(ctx context.Context, d state.DB) error {
@@ -199,7 +295,7 @@ func (r *run) asPrimary(ctx context.Context, d state.DB) error {
 			return errors.New("brak danych na głównym serwerze; przełącz bazę na kopię albo odtwórz backup")
 		}
 		if err := r.initDB(ctx, d); err != nil {
-			os.RemoveAll(filepath.Join(r.n.cfg.Dir, "db", r.name, "data"))
+			os.RemoveAll(filepath.Join(r.dir, "data"))
 			return err
 		}
 	}
@@ -301,7 +397,7 @@ func (r *run) keepSync(ctx context.Context, d state.DB, s engine.Status) error {
 	}
 	if s.Sync != "" {
 		x, ok := find(s.Sync)
-		if !ok {
+		if !ok || !slices.Contains(d.Members, s.Sync) {
 			return alone()
 		}
 		if !x.Sync {
@@ -547,6 +643,9 @@ func (r *run) reachable(d state.DB) bool {
 func (r *run) listen(d state.DB) error {
 	for i, p := range []int{d.Port, d.ReadPort} {
 		l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p+r.n.cfg.Shift)))
+		if errors.Is(err, syscall.EADDRINUSE) {
+			return fmt.Errorf("port %d zajmuje na tym serwerze inny program; zwolnij go albo utwórz bazę na innym porcie", p+r.n.cfg.Shift)
+		}
 		if err != nil {
 			return err
 		}
@@ -579,7 +678,7 @@ func (r *run) feed() (int, error) {
 				return
 			}
 			go func() {
-				if d, ok := r.n.db(r.name); ok && d.Primary != r.n.mesh.ID {
+				if d, ok := r.db(); ok && d.Primary != r.n.mesh.ID {
 					if b := r.remote(d.Primary); b != nil {
 						mesh.Pipe(c, b)
 						return
@@ -601,7 +700,7 @@ func (r *run) client(c net.Conn, readOnly bool) {
 	}
 	// W trakcie przełączania chwilę czekamy, zamiast od razu odmawiać.
 	for end := time.Now().Add(20 * time.Second); ; time.Sleep(250 * time.Millisecond) {
-		if d, ok := r.n.db(r.name); ok {
+		if d, ok := r.db(); ok {
 			if d.Primary == r.n.mesh.ID {
 				if r.open.Load() {
 					r.local(c)
@@ -666,7 +765,7 @@ func (n *Node) serveDB(from, name string, c net.Conn) {
 
 // fetch prosi głównego o strumień z pełną kopią (MariaDB).
 func (r *run) fetch() (io.ReadCloser, error) {
-	d, ok := r.n.db(r.name)
+	d, ok := r.db()
 	if !ok {
 		return nil, errors.New("nie znam tej bazy")
 	}
