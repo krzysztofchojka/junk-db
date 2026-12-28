@@ -1,0 +1,385 @@
+package node
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// Prawdziwe procesy i prawdziwy PostgreSQL. Wymaga JDB_PG_BIN (i ewentualnie JDB_PG_LIB).
+
+type proc struct {
+	t    *testing.T
+	dir  string
+	name string
+	cmd  *exec.Cmd
+}
+
+var bin string
+
+func sh(t *testing.T, args ...string) string {
+	t.Helper()
+	o, err := exec.Command(bin, args...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %v\n%s", args, err, o)
+	}
+	return strings.TrimSpace(string(o))
+}
+
+var nextPort atomic.Int32
+
+// Poniżej zakresu portów tymczasowych, żeby nikt nie zajął ich w trakcie testu.
+func freePort(t *testing.T) int {
+	for range 500 {
+		p := 20000 + os.Getpid()%5000 + int(nextPort.Add(20))
+		if l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p)); err == nil {
+			l.Close()
+			return p
+		}
+	}
+	t.Fatal("brak wolnego portu")
+	return 0
+}
+
+func (p *proc) start() {
+	f, err := os.OpenFile(p.dir+".log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	p.cmd = exec.Command(bin, p.dir, "run")
+	p.cmd.Stdout, p.cmd.Stderr = f, f
+	if err := p.cmd.Start(); err != nil {
+		p.t.Fatal(err)
+	}
+	f.Close()
+}
+
+func (p *proc) postmaster() int {
+	b, _ := os.ReadFile(filepath.Join(p.dir, "db/app/data/postmaster.pid"))
+	i, _ := strconv.Atoi(strings.SplitN(string(b), "\n", 2)[0])
+	return i
+}
+
+func (p *proc) kill() { // jak wyrwanie wtyczki
+	p.cmd.Process.Kill()
+	if i := p.postmaster(); i > 0 {
+		syscall.Kill(i, syscall.SIGKILL)
+	}
+	p.cmd.Wait()
+}
+
+func (p *proc) status() (s Status) {
+	o, err := exec.Command(bin, p.dir, "status", "-json").Output()
+	if err == nil {
+		json.Unmarshal(o, &s)
+	}
+	return
+}
+
+func wait(t *testing.T, what string, d time.Duration, f func() bool) time.Duration {
+	t.Helper()
+	at := time.Now()
+	for !f() {
+		if time.Since(at) > d {
+			t.Fatalf("nie doczekałem się: %s", what)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return time.Since(at)
+}
+
+// writer zapisuje kolejne numery i pamięta tylko potwierdzone.
+type writer struct {
+	mu   sync.Mutex
+	ok   map[int]bool
+	last time.Time
+	gap  time.Duration
+}
+
+func (w *writer) reset() { w.mu.Lock(); w.gap = 0; w.mu.Unlock() }
+func (w *writer) stat() (int, time.Time, time.Duration) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.ok), w.last, w.gap
+}
+
+func (w *writer) run(ctx context.Context, url string, base int) {
+	var c *pgx.Conn
+	for i := base; ctx.Err() == nil; i++ {
+		q, cancel := context.WithTimeout(ctx, 25*time.Second)
+		var err error
+		if c == nil {
+			c, err = pgx.Connect(q, url)
+		}
+		if err == nil {
+			_, err = c.Exec(q, "insert into t values($1)", i)
+		}
+		cancel()
+		if err != nil {
+			if c != nil {
+				c.Close(context.Background())
+				c = nil
+			}
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		w.mu.Lock()
+		w.ok[i] = true
+		if !w.last.IsZero() {
+			w.gap = max(w.gap, time.Since(w.last))
+		}
+		w.last = time.Now()
+		w.mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if c != nil {
+		c.Close(context.Background())
+	}
+}
+
+// Trzy niezależne sieci naraz, żeby całość trwała około minuty.
+func TestChaosPower(t *testing.T)  { t.Parallel(); chaos(t, "power") }
+func TestChaosFreeze(t *testing.T) { t.Parallel(); chaos(t, "freeze") }
+func TestChaosQuorum(t *testing.T) { t.Parallel(); chaos(t, "quorum") }
+
+var build sync.Once
+
+func chaos(t *testing.T, part string) {
+	pgbin := os.Getenv("JDB_PG_BIN")
+	if pgbin == "" {
+		t.Skip("brak JDB_PG_BIN")
+	}
+	root, err := os.MkdirTemp("", "jdb") // t.TempDir ma za długą ścieżkę dla gniazd
+	if err != nil {
+		t.Fatal(err)
+	}
+	build.Do(func() {
+		bin = filepath.Join(os.TempDir(), fmt.Sprintf("junk-db-test-%d", os.Getpid()))
+		if o, err := exec.Command("go", "build", "-race", "-o", bin, "../..").CombinedOutput(); err != nil {
+			t.Errorf("%v %s", err, o)
+		}
+	})
+	ps := map[string]*proc{}
+	t.Cleanup(func() {
+		for _, p := range ps {
+			if p.cmd != nil {
+				p.kill()
+			}
+			if t.Failed() {
+				b, _ := os.ReadFile(p.dir + ".log")
+				t.Logf("=== %s\n%s", p.name, b)
+				b, _ = os.ReadFile(filepath.Join(p.dir, "db/app/pg.log"))
+				t.Logf("=== %s pg\n%s", p.name, b[max(0, len(b)-3000):])
+			}
+		}
+		os.RemoveAll(root)
+	})
+	mk := func(name string) (*proc, []string) {
+		p := &proc{t: t, dir: filepath.Join(root, name), name: name}
+		ps[name] = p
+		l := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+		a := []string{"-name", name, "-listen", l, "-pg-bin", pgbin, "-pg-lib", os.Getenv("JDB_PG_LIB")}
+		if name == "b" { // jedna maszyna, więc porty baz nie mogą się pokrywać
+			a = append(a, "-port-shift", "10")
+		}
+		if name != "w" { // świadek jest za NAT-em
+			a = append(a, "-addr", "http://"+l)
+		}
+		return p, a
+	}
+	a, args := mk("a")
+	sh(t, append([]string{a.dir, "init"}, args...)...)
+	a.start()
+	wait(t, "lider", 20*time.Second, func() bool { return a.status().Leased })
+	for _, x := range [][2]string{{"b", "data"}, {"w", "witness"}} {
+		p, args := mk(x[0])
+		inv := sh(t, a.dir, "invite", x[1])
+		sh(t, append(append([]string{p.dir, "join"}, args...), inv)...)
+		p.start()
+		wait(t, "dołączenie "+x[0], 30*time.Second, func() bool { return p.status().Leased })
+		if o, err := exec.Command(bin, append(append([]string{p.dir + "2", "join"}, args...), inv)...).CombinedOutput(); err == nil {
+			t.Fatalf("zaproszenie zadziałało dwa razy: %s", o)
+		}
+	}
+	b, w := ps["b"], ps["w"]
+
+	port := freePort(t)
+	sh(t, a.dir, "create", "-port", fmt.Sprint(port), "app", "a,b")
+	full := func() bool { d := a.status().State.DBs["app"]; return d.Sync != "" }
+	fullAny := func() bool {
+		for _, p := range ps {
+			if d := p.status().State.DBs["app"]; d.Sync != "" {
+				return true
+			}
+		}
+		return false
+	}
+	t.Logf("pełna kopia po %v", wait(t, "pełna kopia", 60*time.Second, full))
+	if strings.Contains(string(must(os.ReadFile(filepath.Join(w.dir, "config.json")))), "data_key") {
+		t.Fatal("świadek ma klucz haseł")
+	}
+
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	url := func(p *proc) string {
+		return strings.Split(sh(t, p.dir, "url", "app"), "\n")[0]
+	}
+	ua, ub := url(a), url(b)
+	c, err := pgx.Connect(ctx, ua)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Exec(ctx, "create table t(i int primary key)"); err != nil {
+		t.Fatal(err)
+	}
+	c.Close(ctx)
+	// Dwie aplikacje, po jednej na serwer; razem mają zapisywać mimo każdej awarii.
+	wa, wb := &writer{ok: map[int]bool{}}, &writer{ok: map[int]bool{}}
+	var wg sync.WaitGroup
+	wg.Go(func() { wa.run(ctx, ua, 0) })
+	wg.Go(func() { wb.run(ctx, ub, 100_000_000) })
+
+	primary := func() *proc {
+		for _, p := range ps {
+			s := p.status()
+			if d, ok := s.State.DBs["app"]; ok && s.Leased {
+				return ps[s.State.Nodes[d.Primary].Name]
+			}
+		}
+		return nil
+	}
+	other := func(p *proc) (*proc, *writer) {
+		if p == a {
+			return b, wb
+		}
+		return a, wa
+	}
+	moves := func(what string, hurt func(*proc), heal func(*proc)) {
+		t.Helper()
+		wait(t, "pełna kopia przed: "+what, 90*time.Second, fullAny)
+		time.Sleep(time.Second)
+		p := primary()
+		o, wr := other(p)
+		wr.reset()
+		at := time.Now()
+		hurt(p)
+		wait(t, "nowy główny po: "+what, 40*time.Second, func() bool {
+			s := o.status()
+			return s.State.Nodes[s.State.DBs["app"].Primary].Name == o.name
+		})
+		wait(t, "zapisy po: "+what, 30*time.Second, func() bool {
+			_, l, _ := wr.stat()
+			return time.Since(l) < time.Second && time.Since(at) > 2*time.Second
+		})
+		_, _, gap := wr.stat()
+		t.Logf("%-28s przerwa w zapisie %v", what, gap.Round(100*time.Millisecond))
+		heal(p)
+	}
+	switch part {
+	case "power":
+		moves("wyrwana wtyczka", (*proc).kill, (*proc).start)
+		moves("druga wyrwana wtyczka", (*proc).kill, (*proc).start)
+	case "freeze":
+		moves("zawieszony program", func(p *proc) { p.cmd.Process.Signal(syscall.SIGSTOP) }, func(p *proc) { p.cmd.Process.Signal(syscall.SIGCONT) })
+		moves("planowane przełączenie", func(p *proc) { o, _ := other(p); sh(t, p.dir, "switch", "app", o.name) }, func(*proc) {})
+	case "quorum":
+		wait(t, "pełna kopia", 90*time.Second, fullAny)
+		p := primary()
+		_, before, _ := wa.stat()
+		syscall.Kill(p.postmaster(), syscall.SIGKILL)
+		wait(t, "powrót samego silnika", 40*time.Second, func() bool {
+			_, l1, _ := wa.stat()
+			_, l2, _ := wb.stat()
+			return l1.After(before.Add(3*time.Second)) && time.Since(l1) < time.Second && time.Since(l2) < time.Second
+		})
+
+		// Bez większości nie wolno potwierdzać zapisów.
+		wait(t, "pełna kopia", 90*time.Second, fullAny)
+		p = primary()
+		o, _ := other(p)
+		w.kill()
+		o.kill()
+		time.Sleep(leaseTTL + 3*time.Second)
+		_, l1, _ := wa.stat()
+		_, l2, _ := wb.stat()
+		time.Sleep(4 * time.Second)
+		_, m1, _ := wa.stat()
+		_, m2, _ := wb.stat()
+		if !m1.Equal(l1) || !m2.Equal(l2) {
+			t.Fatal("odcięty serwer dalej potwierdza zapisy")
+		}
+		w.start()
+		o.start()
+		wait(t, "powrót po utracie większości", 60*time.Second, func() bool { _, l, _ := wa.stat(); return l.After(m1) && time.Since(l) < time.Second })
+
+	}
+	wait(t, "pełna kopia na koniec", 90*time.Second, fullAny)
+	stop()
+	wg.Wait()
+	verify := func(u, where string) {
+		c, err := pgx.Connect(context.Background(), u)
+		if err != nil {
+			t.Fatal(where, err)
+		}
+		defer c.Close(context.Background())
+		rows, _ := c.Query(context.Background(), "select i from t")
+		l, err := pgx.CollectRows(rows, pgx.RowTo[int])
+		if err != nil {
+			t.Fatal(where, err)
+		}
+		have := map[int]bool{}
+		for _, i := range l {
+			have[i] = true
+		}
+		lost := 0
+		for _, w := range []*writer{wa, wb} {
+			for i := range w.ok {
+				if !have[i] {
+					lost++
+				}
+			}
+		}
+		t.Logf("%s: potwierdzone %d, w bazie %d, utracone %d", where, len(wa.ok)+len(wb.ok), len(l), lost)
+		if lost > 0 {
+			t.Errorf("%s: utracono potwierdzone zapisy: %d", where, lost)
+		}
+	}
+	verify(ua, "główny")
+	time.Sleep(time.Second)
+	for _, p := range []*proc{a, b} { // port odczytu na każdym serwerze
+		verify(strings.Split(sh(t, p.dir, "url", "app"), "\n")[1], "odczyt "+p.name)
+	}
+	for _, p := range ps {
+		if l, _ := os.ReadFile(p.dir + ".log"); strings.Contains(string(l), "DATA RACE") {
+			t.Errorf("%s: wyścig w pamięci", p.name)
+		}
+	}
+}
+
+func TestMain(m *testing.M) {
+	c := m.Run()
+	if bin != "" {
+		os.Remove(bin)
+	}
+	os.Exit(c)
+}
+
+func must[T any](v T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return v
+}

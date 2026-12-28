@@ -1,0 +1,166 @@
+// junk-db: bazy danych, które przeżywają awarię serwera.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+
+	"junkdb/internal/mesh"
+	"junkdb/internal/node"
+)
+
+var version = "dev"
+
+const usage = `junk-db KATALOG POLECENIE
+
+  init   -name N -listen A:P [-addr URL] [-pg-bin K]    nowa sieć
+  join   -name N -listen A:P [-addr URL] [-pg-bin K] ZAPROSZENIE
+  run                                                   praca (usługa)
+  invite data|witness                                   zaproszenie, ważne godzinę
+  status
+  create [-port P] [-fast] BAZA SERWER[,SERWER…]        pierwszy będzie główny
+  url    BAZA                                           adresy: główny i odczyt
+  switch BAZA SERWER                                    planowane przełączenie
+`
+
+func main() {
+	if len(os.Args) == 2 && os.Args[1] == "version" {
+		fmt.Println(version)
+		return
+	}
+	if len(os.Args) < 3 {
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	if err := cmd(os.Args[1], os.Args[2], os.Args[3:]); err != nil {
+		fmt.Fprintln(os.Stderr, "Błąd:", err)
+		os.Exit(1)
+	}
+}
+
+func cmd(dir, name string, args []string) error {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	file := filepath.Join(dir, "config.json")
+	fs := flag.NewFlagSet(name, flag.ExitOnError)
+	ask := func(q node.Req) error {
+		t, err := node.Ask(dir, q)
+		if t != "" {
+			fmt.Println(t)
+		}
+		return err
+	}
+	switch name {
+	case "init", "join":
+		c := &node.Config{Dir: dir, Role: "data", Seed: mesh.NewSeed()}
+		fs.StringVar(&c.Name, "name", "", "nazwa serwera")
+		fs.StringVar(&c.Listen, "listen", "127.0.0.1:7781", "adres nasłuchu")
+		fs.StringVar(&c.Addr, "addr", "", "adres dla innych serwerów; pusty za NAT-em")
+		fs.StringVar(&c.PgBin, "pg-bin", "", "katalog programów PostgreSQL")
+		fs.StringVar(&c.PgLib, "pg-lib", "", "katalog bibliotek PostgreSQL")
+		fs.IntVar(&c.Shift, "port-shift", 0, "przesunięcie lokalnych portów baz")
+		fs.Parse(args)
+		if c.Name == "" {
+			return fmt.Errorf("podaj -name")
+		}
+		if _, err := os.Stat(file); err == nil {
+			return fmt.Errorf("%s już istnieje", file)
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+		if name == "join" {
+			if err := node.Join(context.Background(), c, fs.Arg(0)); err != nil {
+				return err
+			}
+		} else {
+			c.DataKey = mesh.NewSeed()
+			if err := os.WriteFile(filepath.Join(dir, "bootstrap"), nil, 0o600); err != nil {
+				return err
+			}
+		}
+		return c.Save(file)
+	case "run":
+		c, err := node.Load(file)
+		if err != nil {
+			return err
+		}
+		n, err := node.New(c)
+		if err != nil {
+			return err
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		_, e := os.Stat(filepath.Join(dir, "bootstrap"))
+		return n.Run(ctx, e == nil)
+	case "status":
+		t, err := node.Ask(dir, node.Req{Cmd: "status"})
+		if err != nil {
+			return err
+		}
+		if slices.Contains(args, "-json") {
+			fmt.Println(t)
+			return nil
+		}
+		return show(t)
+	case "invite":
+		if len(args) == 1 {
+			return ask(node.Req{Cmd: name, Role: args[0]})
+		}
+	case "create":
+		port := fs.Int("port", 15432, "port główny; następny służy do odczytu")
+		fast := fs.Bool("fast", false, "nie czekaj na kopię: szybciej, awaria może zabrać ostatnie sekundy")
+		fs.Parse(args)
+		if fs.NArg() == 2 {
+			return ask(node.Req{Cmd: name, Name: fs.Arg(0), Members: strings.Split(fs.Arg(1), ","), Port: *port, Safe: !*fast})
+		}
+	case "url":
+		if len(args) == 1 {
+			return ask(node.Req{Cmd: name, Name: args[0]})
+		}
+	case "switch":
+		if len(args) == 2 {
+			return ask(node.Req{Cmd: name, Name: args[0], Node: args[1]})
+		}
+	}
+	return fmt.Errorf("złe użycie\n%s", usage)
+}
+
+func show(t string) error {
+	var s node.Status
+	if err := json.Unmarshal([]byte(t), &s); err != nil {
+		return err
+	}
+	who := func(id string) string {
+		if p, ok := s.State.Nodes[id]; ok {
+			return p.Name
+		}
+		return "brak"
+	}
+	fmt.Printf("Lider: %s\n\n", who(s.Leader))
+	w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
+	fmt.Fprintln(w, "SERWER\tROLA\tOSTATNIO")
+	for id, p := range s.State.Nodes {
+		seen := "nie odpowiada"
+		if x, ok := s.Seen[id]; ok {
+			seen = x.Seen.Format("15:04:05")
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\n", p.Name, p.Role, seen)
+	}
+	fmt.Fprintln(w, "\nBAZA\tPORTY\tGŁÓWNY\tPEŁNA KOPIA")
+	for _, d := range s.State.DBs {
+		fmt.Fprintf(w, "%s\t%d, %d\t%s\t%s\n", d.Name, d.Port, d.ReadPort, who(d.Primary), who(d.Sync))
+	}
+	return w.Flush()
+}

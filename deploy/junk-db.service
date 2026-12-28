@@ -1,0 +1,31 @@
+[Unit]
+Description=junk-db: bazy danych odporne na awarię serwera
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=junkdb
+Group=junkdb
+ExecStart=/usr/local/bin/junk-db /var/lib/junk-db run
+Restart=always
+RestartSec=2
+# Najpierw program sam zatrzymuje silniki; reszta ginie dopiero po limicie.
+KillMode=mixed
+TimeoutStopSec=60
+LimitNOFILE=65536
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/junk-db
+ProtectHome=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

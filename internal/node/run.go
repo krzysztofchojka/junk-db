@@ -1,0 +1,489 @@
+package node
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"junkdb/internal/mesh"
+	"junkdb/internal/pg"
+	"junkdb/internal/state"
+)
+
+// run pilnuje jednej bazy na tym serwerze. Na serwerze bez kopii tylko
+// przekazuje połączenia tam, gdzie ona jest.
+type run struct {
+	n    *Node
+	name string
+	pg   *pg.PG
+
+	open  atomic.Bool // główny z ważnymi ustawieniami: wolno przyjmować połączenia
+	read  atomic.Bool // świeża kopia do odczytu
+	up    atomic.Bool // proces silnika działa
+	conns sync.Map    // połączenia do lokalnego głównego, do zerwania przy utracie dzierżawy
+
+	mu       sync.Mutex
+	st       DBStat
+	fails    int
+	lost     time.Time // od kiedy kopia synchroniczna nie odpowiada
+	idle     time.Time // od kiedy ta kopia nic nie dostaje
+	stopping bool
+	busy     sync.Mutex // trzyma je krok w toku
+	lis      []net.Listener
+}
+
+func (r *run) stat() DBStat { r.mu.Lock(); defer r.mu.Unlock(); return r.st }
+
+// sync uruchamia pilnowanie każdej znanej bazy.
+func (n *Node) sync() {
+	if n.cfg.Role != "data" {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for name, d := range n.view.DBs {
+		if n.runs[name] != nil {
+			continue
+		}
+		sec, err := unseal(n.cfg.DataKey, name, d.Secret)
+		if err != nil {
+			log.Printf("%s: %v", name, err)
+			continue
+		}
+		dir := filepath.Join(n.cfg.Dir, "db", name)
+		r := &run{n: n, name: name, pg: &pg.PG{Bin: n.cfg.PgBin, Lib: n.cfg.PgLib, Dir: dir, Name: name, Node: n.mesh.ID, Port: d.Port + n.cfg.Shift, Sec: sec}}
+		if err := r.listen(d); err != nil {
+			log.Printf("%s: %v", name, err)
+			for _, l := range r.lis {
+				l.Close()
+			}
+			continue
+		}
+		n.runs[name] = r
+		go r.loop()
+		go r.guard()
+	}
+}
+
+func (r *run) loop() {
+	for {
+		r.busy.Lock()
+		r.mu.Lock()
+		end := r.stopping
+		r.mu.Unlock()
+		if end {
+			r.busy.Unlock()
+			return
+		}
+		err := r.step()
+		if err != nil {
+			log.Printf("%s: %v", r.name, err)
+		}
+		r.mu.Lock()
+		r.st.Error = ""
+		if err != nil {
+			r.st.Error = err.Error()
+		}
+		r.mu.Unlock()
+		r.busy.Unlock()
+		time.Sleep(tick / 2)
+	}
+}
+
+// guard działa niezależnie od step, który może utknąć na długiej operacji.
+func (r *run) guard() {
+	for {
+		time.Sleep(100 * time.Millisecond)
+		if d, _ := r.n.db(r.name); r.open.Load() && (!r.n.leased() || d.Primary != r.n.mesh.ID) {
+			r.fence()
+		}
+		r.mu.Lock()
+		end := r.stopping
+		r.mu.Unlock()
+		if end {
+			return
+		}
+	}
+}
+
+// fence odcina aplikacje natychmiast, zanim silnik zdąży się zatrzymać.
+func (r *run) fence() {
+	r.open.Store(false)
+	r.conns.Range(func(k, _ any) bool { k.(net.Conn).Close(); return true })
+}
+
+func (r *run) shutdown() {
+	r.mu.Lock()
+	r.stopping = true
+	r.mu.Unlock()
+	r.busy.Lock()
+	defer r.busy.Unlock()
+	for _, l := range r.lis {
+		l.Close()
+	}
+	r.open.Store(false)
+	if r.pg.HasData() && r.pg.Running() {
+		if err := r.pg.Stop("fast"); err != nil {
+			r.pg.Stop("immediate")
+		}
+	}
+	r.fence()
+}
+
+func (r *run) note(up, primary bool, lsn int64) {
+	r.up.Store(up)
+	r.mu.Lock()
+	r.st.Running, r.st.Primary, r.st.LSN = up, primary, lsn
+	r.mu.Unlock()
+}
+
+func (r *run) step() error {
+	d, ok := r.n.db(r.name)
+	me := r.n.mesh.ID
+	if !ok || !slices.Contains(d.Members, me) {
+		return nil
+	}
+	ctx := context.Background()
+	if d.Primary == me {
+		return r.asPrimary(ctx, d)
+	}
+	return r.asReplica(ctx, d)
+}
+
+func (r *run) asPrimary(ctx context.Context, d state.DB) error {
+	r.read.Store(false)
+	if !r.n.leased() {
+		r.fence()
+		if r.pg.HasData() && !r.pg.IsStandby() && r.pg.Running() {
+			log.Printf("%s: brak większości serwerów, zatrzymuję zapis", r.name)
+			r.note(false, false, 0)
+			return r.pg.Stop("immediate")
+		}
+		return nil
+	}
+	if !r.pg.HasData() {
+		if d.Ready { // pusta baza w miejscu utraconej skasowałaby też kopie
+			return errors.New("brak danych na głównym serwerze; przełącz bazę na kopię albo odtwórz backup")
+		}
+		if err := r.pg.Init(ctx); err != nil {
+			os.RemoveAll(filepath.Join(r.pg.Dir, "data"))
+			return err
+		}
+	}
+	if !r.pg.Running() {
+		r.note(false, false, 0)
+		if err := r.pg.Start(ctx, d.Sync); err != nil {
+			r.fails++
+			if r.fails >= 3 && d.Sync != "" { // silnik nie wstaje, oddaj bazę kopii
+				log.Printf("%s: PostgreSQL nie wstaje, oddaję bazę kopii", r.name)
+				d.Primary, d.Sync, d.Move = d.Sync, "", ""
+				return errors.Join(err, r.n.apply(state.Cmd{Op: "db", DB: &d}))
+			}
+			return err
+		}
+	}
+	r.fails = 0
+	s, err := r.pg.Status(ctx)
+	if err != nil {
+		return err
+	}
+	if s.Standby {
+		log.Printf("%s: przejmuję rolę głównego", r.name)
+		if err := r.pg.Promote(ctx); err != nil {
+			return err
+		}
+		if s, err = r.pg.Status(ctx); err != nil {
+			return err
+		}
+	}
+	r.note(true, true, s.LSN)
+	if !d.Ready {
+		d.Ready = true
+		return r.n.apply(state.Cmd{Op: "db", DB: &d})
+	}
+	if d.Move != "" {
+		return r.move(d)
+	}
+	if err := r.keepSync(ctx, d, s); err != nil {
+		return err
+	}
+	if r.n.leased() {
+		r.open.Store(true)
+	}
+	return nil
+}
+
+// keepSync utrzymuje zgodność trzech rzeczy: uzgodnionego d.Sync, ustawienia
+// PostgreSQL i tego, która kopia żyje. Kolejność jest istotna: kopię ogłaszamy
+// dopiero, gdy ma wszystko, a zwalniamy silnik z czekania dopiero, gdy sieć
+// uzgodni, że ta kopia nie może już przejąć bazy.
+func (r *run) keepSync(ctx context.Context, d state.DB, s pg.Status) error {
+	find := func(id string) (pg.Replica, bool) {
+		for _, x := range s.Replicas {
+			if x.Name == id && x.Streaming {
+				return x, true
+			}
+		}
+		return pg.Replica{}, false
+	}
+	alone := func() error {
+		d.Sync = ""
+		if err := r.n.apply(state.Cmd{Op: "db", DB: &d}); err != nil { // nowy Rev unieważnia też zgłoszenia w drodze
+			return err
+		}
+		return r.pg.SetSync(ctx, "")
+	}
+	if !d.Safe {
+		if d.Sync != "" || s.Sync != "" {
+			return alone()
+		}
+		return nil
+	}
+	if d.Sync != "" {
+		if s.Sync != d.Sync {
+			return r.pg.SetSync(ctx, d.Sync)
+		}
+		if _, ok := find(d.Sync); ok {
+			r.lost = time.Time{}
+			return nil
+		}
+		if r.lost.IsZero() {
+			r.lost = time.Now()
+		}
+		if time.Since(r.lost) < 5*time.Second {
+			return nil
+		}
+		log.Printf("%s: kopia %.8s nie odpowiada, pracuję bez niej", r.name, d.Sync)
+		r.lost = time.Time{}
+		return alone()
+	}
+	if s.Sync != "" {
+		x, ok := find(s.Sync)
+		if !ok {
+			return alone()
+		}
+		if !x.Sync {
+			return nil
+		}
+		// Od chwili Sync każdy zapis czeka na tę kopię; poczekaj jeszcze, aż
+		// potwierdzi to, co powstało wcześniej.
+		target := s.LSN
+		for range 50 {
+			now, err := r.pg.Status(ctx)
+			if err != nil {
+				return err
+			}
+			s = now
+			if x, ok = find(s.Sync); !ok {
+				return alone()
+			}
+			if x.Sync && s.LSN-x.Lag >= target {
+				d.Sync = x.Name
+				log.Printf("%s: kopia %.8s ma komplet, zapisy są w dwóch miejscach", r.name, x.Name)
+				return r.n.apply(state.Cmd{Op: "db", DB: &d})
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		return nil
+	}
+	best := pg.Replica{Lag: 16 << 20}
+	for _, x := range s.Replicas {
+		if x.Streaming && x.Lag < best.Lag && slices.Contains(d.Members, x.Name) {
+			best = x
+		}
+	}
+	if best.Name != "" {
+		return r.pg.SetSync(ctx, best.Name)
+	}
+	return nil
+}
+
+// move: planowane przełączenie. Zwykłe zatrzymanie PostgreSQL czeka, aż kopia
+// odbierze wszystko, więc nic nie ginie.
+func (r *run) move(d state.DB) error {
+	if d.Move != d.Sync {
+		d.Move = ""
+		return errors.Join(errors.New("przełączenie anulowane: ta kopia nie ma kompletu danych"), r.n.apply(state.Cmd{Op: "db", DB: &d}))
+	}
+	r.open.Store(false)
+	if err := r.pg.Stop("fast"); err != nil {
+		return err
+	}
+	r.note(false, false, 0)
+	d.Primary, d.Sync, d.Move = d.Move, "", ""
+	return r.n.apply(state.Cmd{Op: "db", DB: &d})
+}
+
+func (r *run) asReplica(ctx context.Context, d state.DB) error {
+	if r.open.Load() {
+		r.fence()
+	}
+	if r.pg.HasData() && !r.pg.IsStandby() {
+		r.read.Store(false)
+		r.note(false, false, 0)
+		if r.pg.Running() {
+			if err := r.pg.Stop("immediate"); err != nil {
+				return err
+			}
+		}
+		if !r.n.leased() {
+			return nil
+		}
+		log.Printf("%s: byłem głównym, wracam jako kopia", r.name)
+		if err := r.pg.Rewind(ctx); err != nil {
+			log.Printf("%s: cofnięcie nieudane, pobieram całość: %v", r.name, err)
+			return r.pg.Clone(ctx)
+		}
+	}
+	if !d.Ready || (!r.pg.HasData() && !r.n.leased()) {
+		return nil
+	}
+	if !r.pg.HasData() {
+		log.Printf("%s: pobieram kopię", r.name)
+		if err := r.pg.Clone(ctx); err != nil {
+			return err
+		}
+	}
+	if !r.pg.Running() {
+		r.read.Store(false)
+		r.note(false, false, 0)
+		if err := r.pg.Start(ctx, ""); err != nil {
+			return err
+		}
+	}
+	s, err := r.pg.Status(ctx)
+	if err != nil {
+		return err
+	}
+	r.note(true, !s.Standby, s.LSN)
+	r.read.Store(s.Receiving)
+	if s.Receiving || !r.n.leased() {
+		r.idle = time.Time{}
+		return nil
+	}
+	if r.idle.IsZero() {
+		r.idle = time.Now()
+	}
+	// Główny jest osiągalny, a mimo to nic nie przychodzi: za duża przerwa.
+	// Kopii uznanej za pełną nie ruszamy, dopóki sieć jej nie zwolni.
+	if time.Since(r.idle) > time.Minute && d.Sync != r.n.mesh.ID && r.reachable(d) {
+		r.idle = time.Time{}
+		log.Printf("%s: kopia zbyt stara, pobieram od nowa", r.name)
+		if err := r.pg.Stop("fast"); err != nil {
+			return err
+		}
+		return r.pg.Clone(ctx)
+	}
+	return nil
+}
+
+func (r *run) reachable(d state.DB) bool {
+	c := r.remote(d.Primary)
+	if c == nil {
+		return false
+	}
+	c.Close()
+	return true
+}
+
+// --- porty dla aplikacji ---
+
+func (r *run) listen(d state.DB) error {
+	for i, p := range []int{d.Port, d.ReadPort} {
+		l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(p+r.n.cfg.Shift)))
+		if err != nil {
+			return err
+		}
+		r.lis = append(r.lis, l)
+		go func() {
+			for {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				go r.client(c, i == 1)
+			}
+		}()
+	}
+	return nil
+}
+
+func (r *run) client(c net.Conn, readOnly bool) {
+	if readOnly && r.read.Load() {
+		if b, err := net.Dial("unix", r.pg.Sock()); err == nil {
+			mesh.Pipe(c, b)
+			return
+		}
+	}
+	// W trakcie przełączania chwilę czekamy, zamiast od razu odmawiać.
+	for end := time.Now().Add(20 * time.Second); ; time.Sleep(250 * time.Millisecond) {
+		if d, ok := r.n.db(r.name); ok {
+			if d.Primary == r.n.mesh.ID {
+				if r.open.Load() {
+					r.local(c)
+					return
+				}
+			} else if b := r.remote(d.Primary); b != nil {
+				mesh.Pipe(c, b)
+				return
+			}
+		}
+		if time.Now().After(end) {
+			c.Close()
+			return
+		}
+	}
+}
+
+// remote łączy z głównym; bajt powitalny odróżnia go od serwera, który dopiero nim zostaje.
+func (r *run) remote(id string) net.Conn {
+	b, err := r.n.mesh.Dial(id, mesh.Header{Kind: "db", Arg: r.name})
+	if err != nil {
+		return nil
+	}
+	b.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := b.Read(make([]byte, 1)); err != nil {
+		b.Close()
+		return nil
+	}
+	b.SetReadDeadline(time.Time{})
+	return b
+}
+
+func (r *run) local(c net.Conn) {
+	b, err := net.Dial("unix", r.pg.Sock())
+	if err != nil {
+		c.Close()
+		return
+	}
+	r.conns.Store(c, nil)
+	defer r.conns.Delete(c)
+	if !r.open.Load() { // zdążyło się zmienić przed zapisaniem połączenia
+		c.Close()
+	}
+	mesh.Pipe(c, b)
+}
+
+// serveDB obsługuje połączenie z innego serwera i nigdy nie przekazuje go dalej.
+func (n *Node) serveDB(from, name string, c net.Conn) {
+	n.mu.Lock()
+	r := n.runs[name]
+	n.mu.Unlock()
+	if r == nil || n.role(from) != "data" || !r.open.Load() {
+		c.Close()
+		return
+	}
+	if _, err := c.Write([]byte{1}); err != nil {
+		c.Close()
+		return
+	}
+	r.local(c)
+}
