@@ -1,5 +1,6 @@
 import {mascot} from './mascot.js';
 import * as net from './net.js';
+import {docs} from './doc.js';
 
 const $ = s => document.querySelector(s);
 function h(tag, a, ...kids) {
@@ -16,8 +17,9 @@ function h(tag, a, ...kids) {
   return e;
 }
 
-let S = null, view = location.hash.slice(1), backups = null;
-const views = {bazy: 'Bazy', serwery: 'Serwery', kopie: 'Backupy', konto: 'Konto'};
+const hash = () => location.hash.slice(1).split('/')[0]; // za ukośnikiem jest rozdział dokumentacji
+let S = null, view = hash(), backups = null;
+const views = {bazy: 'Bazy', serwery: 'Serwery', kopie: 'Backupy', konto: 'Konto', dokumentacja: 'Dokumentacja'};
 
 async function api(path, body, again) {
   const r = await net.send(path, body === undefined ? {} : {method: 'POST', headers: {'X-JDB': '1', 'Content-Type': 'application/json'}, body: JSON.stringify(body)}, body === undefined || again);
@@ -183,8 +185,9 @@ const newKey = d => modal('Nowy klucz do ' + d.name, h('div', {}, field('Dla jak
     h('div.note.warn', {}, 'Klucz zobaczysz tylko teraz. Kto go ma, ma pełny dostęp do tej bazy.'),
     h('details', {open: true}, h('summary', {}, 'Serwer z Linuksem'), h('p', {}, 'Uruchom raz. Powstanie usługa, która daje aplikacji zwykły lokalny port bazy.'), copy(`curl -fsSL ${relUrl}connect.sh | sudo JDB_KEY=${key} sh -s ${d.name.replace(/_/g, '-')}`), field('Adres dla aplikacji', copy(url))),
     h('details', {}, h('summary', {}, 'Mac lub Windows'), h('p', {}, 'Pobierz program dla ', h('a', {href: relUrl + 'junk-db-connect-darwin-arm64'}, 'Maca (M1 i nowsze)'), ', ', h('a', {href: relUrl + 'junk-db-connect-darwin-amd64'}, 'Maca Intel'), ' albo ', h('a', {href: relUrl + 'junk-db-connect-windows-amd64.exe'}, 'Windows'), '. Uruchom go z kluczem w zmiennej JDB_KEY i użyj adresu powyżej.')),
-    d.engine !== 'mongodb' && h('details', {}, h('summary', {}, 'Hosting PHP, bez własnych programów'), h('p', {}, 'Wgraj ', h('a', {href: relUrl + 'junkdb.php'}, 'junkdb.php'), ' i pytaj bazę przez HTTPS. Nie zastępuje PDO, więc gotowe aplikacje jak WordPress tak nie zadziałają.'),
+    d.engine !== 'mongodb' && h('details', {}, h('summary', {}, 'Hosting PHP, bez własnych programów'), h('p', {}, 'Wgraj ', h('a', {href: 'docs/junkdb.php', download: 'junkdb.php'}, 'junkdb.php'), ' i pytaj bazę przez HTTPS. Nie zastępuje PDO, więc gotowe aplikacje jak WordPress tak nie zadziałają.'),
       copy(`require 'junkdb.php';\n$db = new JunkDB('${key}');\n$rows = $db->query('select * from posts where id = ${maria ? '?' : '$1'}', [5]);`)),
+    h('p', {}, 'Przykłady dla Node.js i PHP są w zakładce Dokumentacja.'),
     h('details', {}, h('summary', {}, 'Sam klucz'), copy(key))));
 });
 const swap = d => modal(`Przełączyć ${d.name} na ${nname(d.sync)}?`, h('p', {}, 'Zapisy staną na kilka sekund, a aplikacje połączą się ponownie. Żadne dane nie zginą.'), 'Przełącz', async () => { await run({cmd: 'switch', name: d.name, node: d.sync}); toast('Przełączam ' + d.name + '.'); });
@@ -347,10 +350,18 @@ async function servers() {
 }
 const srv = () => net.cloud && btn('Serwer: ' + (net.current()?.name || '?'), servers, '.who');
 
+let doc = null;
+const viewDocs = () => [h('div.top', {}, h('h1', {}, 'Dokumentacja')), doc ??= docs(h, copy)];
+// Dokumentację można czytać bez konta.
+function guest() {
+  $('#app').replaceChildren(h('header', {}, h('div.logo', {}, h('img', {src: 'icon.svg', alt: ''}), 'junk-db'), h('span.sp'), h('a.btn', {href: '#bazy'}, 'Zaloguj')), h('main.docpage', {}, viewDocs()));
+  doc.go();
+}
+
 function draw() {
   if (!S) return;
   if (!views[view]) view = 'bazy';
-  const body = {bazy: viewDBs, serwery: viewNodes, kopie: viewBackups, konto: viewMe}[view]();
+  const body = {bazy: viewDBs, serwery: viewNodes, kopie: viewBackups, konto: viewMe, dokumentacja: viewDocs}[view]();
   $('#app').replaceChildren(h('div.shell', {}, h('header', {}, h('div.logo', {}, h('img', {src: 'icon.svg', alt: ''}), 'junk-db'), h('span.sp'), srv(), btn('Wyloguj', async () => { try { await api('logout', {}); } catch { /* i tak wychodzimy */ } S = null; login(); }, '.who')),
     h('nav', {'aria-label': 'Menu'}, Object.entries(views).map(([k, t]) => h('a' + (k === view ? '.on' : ''), {href: '#' + k, 'aria-current': k === view ? 'page' : null}, t))),
     h('main', {}, !S.quorum && h('div.note.err', {}, 'Ten serwer nie widzi większości sieci. Zapisy do baz są wstrzymane, a niczego nie da się teraz zmienić.'), body)));
@@ -358,6 +369,7 @@ function draw() {
 
 function login() {
   document.querySelectorAll('.modal').forEach(m => m.remove()); document.body.classList.remove('lock');
+  if (view === 'dokumentacja') return guest();
   const er = h('p', {role: 'alert', style: 'color:var(--danger)'}), go = h('button.pri', {type: 'submit'}, 'Zaloguj');
   const fail = x => {
     er.textContent = x.message;
@@ -369,10 +381,12 @@ function login() {
     h('div', {html: mascot('ok')}), h('h1', {}, 'junk-db'),
     field('Konto', inp('u', '', {autocomplete: 'username', required: true, autocapitalize: 'none'})), field('Hasło', inp('p', '', {type: 'password', autocomplete: 'current-password', required: true})), er, go,
     canKey() && btn('Zaloguj passkeyem', async () => { er.textContent = ''; try { await keyLogin(); await start(); } catch (x) { fail(x); } }, '.key'),
-    net.cloud && h('p', {style: 'text-align:center;margin-top:12px'}, srv()));
+    h('p', {style: 'text-align:center;margin-top:12px'}, h('a', {href: '#dokumentacja'}, 'Dokumentacja'), net.cloud && [' ', srv()]));
   $('#app').replaceChildren(h('div.login', {}, f));
 }
-function down() { $('#app').replaceChildren(h('div.login', {}, h('div', {}, h('div', {html: mascot('off')}), h('h1', {}, 'Żaden serwer nie odpowiada'), h('p', {}, 'Sprawdzam dalej. Panel wróci sam.')))); }
+function down() {
+  if (view === 'dokumentacja') return guest();
+  $('#app').replaceChildren(h('div.login', {}, h('div', {}, h('div', {html: mascot('off')}), h('h1', {}, 'Żaden serwer nie odpowiada'), h('p', {}, 'Sprawdzam dalej. Panel wróci sam.')))); }
 
 let busy = false, drawn = '';
 async function refresh(force) {
@@ -383,11 +397,17 @@ async function refresh(force) {
     S = s;
     // Bez liczników, które rosną cały czas: rysowanie od nowa gubi zaznaczenie i fokus.
     const now = JSON.stringify([s, view], (k, v) => k === 'lsn' ? undefined : k === 'age' ? v >= 0 && v < 10 : v);
-    if (!$('.modal') && (force || now !== drawn)) { drawn = now; draw(); }
+    if (!$('.modal') && (force || now !== drawn && view !== 'dokumentacja')) { drawn = now; draw(); }
   } catch (e) { if (e.down) { S = null; drawn = ''; down(); } } finally { busy = false; }
 }
 async function start() { drawn = ''; await refresh(true); if (S) loadBackups(); }
-addEventListener('hashchange', () => { view = location.hash.slice(1); draw(); if (view === 'kopie') loadBackups(); });
-setInterval(() => { if (!document.hidden && !$('form:has([name=u][autocomplete=username])')) refresh(); }, 4000);
+addEventListener('hashchange', () => {
+  const was = view;
+  view = hash();
+  if (view === 'dokumentacja' && was === view) return doc?.go();
+  if (S) { draw(); if (view === 'dokumentacja') doc.go(); else scrollTo(0, 0); } else if (view === 'dokumentacja') guest(); else start();
+  if (S && view === 'kopie') loadBackups();
+});
+setInterval(() => { if (!document.hidden && !$('form:has([name=u][autocomplete=username]), .docpage')) refresh(); }, 4000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S) refresh(); });
 start();

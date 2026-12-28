@@ -4,6 +4,8 @@
 
 > Wersja 0.5, wczesna. Działają PostgreSQL 18, MariaDB 11.8 i MongoDB 8.0. **Nie trzymaj tu jeszcze jedynej kopii danych.**
 
+**Łączysz aplikację?** Zacznij od [dokumentacji z przykładami dla Node.js i PHP](internal/node/web/docs/docs.md). To samo pokazuje zakładka Dokumentacja w panelu, także bez logowania.
+
 ## Jak to działa
 
 - Każda baza ma jeden serwer **główny** i kopie na żywo. Zapis jest potwierdzany, gdy ma go też pełna kopia. Gdy żadna kopia nie działa, główny pracuje sam, a sieć to zapamiętuje.
@@ -49,7 +51,7 @@ curl -fsSL https://github.com/krzysztofchojka/junk-db/releases/latest/download/c
 
 **Mac, Windows, kontener:** `junk-db-connect` z [wydań](https://github.com/krzysztofchojka/junk-db/releases/latest), z kluczem w `JDB_KEY` albo `-file PLIK`. Port zmienia `-port`.
 
-**Hosting PHP bez własnych programów:** [junkdb.php](clients/php/junkdb.php) pyta bazę przez HTTPS i sam przechodzi na inny serwer. Nie zastępuje PDO, więc WordPress tak nie zadziała.
+**Bez własnych programów:** [junkdb.php](internal/node/web/docs/junkdb.php) albo [junkdb.mjs](internal/node/web/docs/junkdb.mjs) (Node.js, serverless) pyta bazę przez HTTPS i sam przechodzi na inny serwer. Nie zastępuje PDO ani zwykłych sterowników, więc WordPress tak nie zadziała.
 
 **Dowolny język:**
 
