@@ -258,6 +258,7 @@ func (w *writer) run(ctx context.Context, addr string, base int) {
 func TestChaosPower(t *testing.T)  { t.Parallel(); chaos(t, "power") }
 func TestChaosFreeze(t *testing.T) { t.Parallel(); chaos(t, "freeze") }
 func TestChaosQuorum(t *testing.T) { t.Parallel(); chaos(t, "quorum") }
+func TestChaosRescue(t *testing.T) { t.Parallel(); chaos(t, "rescue") }
 
 var build sync.Once
 
@@ -316,6 +317,9 @@ func chaos(t *testing.T, part string) {
 		if name == "b" { // jedna maszyna, więc porty baz nie mogą się pokrywać
 			a = append(a, "-port-shift", "10")
 		}
+		if name == "c" {
+			a = append(a, "-port-shift", "20")
+		}
 		if name != "w" { // świadek jest za NAT-em
 			a = append(a, "-addr", "http://"+l)
 		}
@@ -325,12 +329,16 @@ func chaos(t *testing.T, part string) {
 	sh(t, append([]string{a.dir, "init"}, args...)...)
 	a.start()
 	wait(t, "lider", 20*time.Second, func() bool { return a.status().Leased })
-	for _, x := range [][2]string{{"b", "data"}, {"w", "witness"}} {
-		p, args := mk(x[0])
-		inv := sh(t, a.dir, "invite", x[1])
+	join := func(from *proc, name, role string) (p *proc, args []string, inv string) {
+		p, args = mk(name)
+		inv = sh(t, from.dir, "invite", role)
 		sh(t, append(append([]string{p.dir, "join"}, args...), inv)...)
 		p.start()
-		wait(t, "dołączenie "+x[0], 30*time.Second, func() bool { return p.status().Leased })
+		wait(t, "dołączenie "+name, 30*time.Second, func() bool { return p.status().Leased })
+		return
+	}
+	for _, x := range [][2]string{{"b", "data"}, {"w", "witness"}} {
+		p, args, inv := join(a, x[0], x[1])
 		if o, err := exec.Command(bin, append(append([]string{p.dir + "2", "join"}, args...), inv)...).CombinedOutput(); err == nil {
 			t.Fatalf("zaproszenie zadziałało dwa razy: %s", o)
 		}
@@ -414,6 +422,30 @@ func chaos(t *testing.T, part string) {
 		t.Logf("%-28s przerwa w zapisie %v", what, gap.Round(100*time.Millisecond))
 		heal(p)
 	}
+	verify := func(u, where string) {
+		c := dial(u)
+		defer c.Close()
+		l, err := c.all(context.Background())
+		if err != nil {
+			t.Fatal(where, err)
+		}
+		have := map[int]bool{}
+		for _, i := range l {
+			have[i] = true
+		}
+		lost := 0
+		for _, w := range []*writer{wa, wb} {
+			for i := range w.ok {
+				if !have[i] {
+					lost++
+				}
+			}
+		}
+		t.Logf("%s: potwierdzone %d, w bazie %d, utracone %d", where, len(wa.ok)+len(wb.ok), len(l), lost)
+		if lost > 0 {
+			t.Errorf("%s: utracono potwierdzone zapisy: %d", where, lost)
+		}
+	}
 	switch part {
 	case "power":
 		moves("wyrwana wtyczka", (*proc).kill, (*proc).start)
@@ -494,33 +526,107 @@ func chaos(t *testing.T, part string) {
 			return false
 		})
 	}
+	if part == "rescue" {
+		say := func(p *proc, in string, args ...string) (string, error) {
+			c := exec.Command(bin, append([]string{p.dir}, args...)...)
+			c.Stdin = strings.NewReader(in)
+			o, err := c.CombinedOutput()
+			return strings.TrimSpace(string(o)), err
+		}
+		sh(t, a.dir, "backup-to", "dir:"+filepath.Join(root, "kopie"))
+		key := sh(t, a.dir, "rescue")
+
+		// Jeden serwer przepadł: skreślamy go i dodajemy nowy.
+		if o, err := say(a, "", "remove", "w"); err == nil || !strings.Contains(o, "działa") {
+			t.Fatalf("usunięto działający serwer: %s", o)
+		}
+		w.kill()
+		wait(t, "usunięcie martwego świadka", 30*time.Second, func() bool { _, err := say(a, "", "remove", "w"); return err == nil })
+		wait(t, "dwa serwery w stanie", 10*time.Second, func() bool { return len(b.status().State.Nodes) == 2 })
+		v, _, _ := join(a, "v", "witness")
+		w.start()
+		time.Sleep(3 * time.Second)
+		if w.status().Leased || len(a.status().State.Nodes) != 3 {
+			t.Fatal("usunięty serwer wrócił do sieci")
+		}
+		w.kill()
+
+		// Przepadły dwa z trzech: ostatni zostaje sam, z kompletem danych.
+		wait(t, "pełna kopia przed stratą dwóch", 90*time.Second, fullAny)
+		time.Sleep(time.Second)
+		p := primary()
+		o, wr := other(p)
+		if _, err := say(o, o.name, "alone"); err == nil {
+			t.Fatal("alone zadziałało przy działającym programie")
+		}
+		p.kill()
+		v.kill()
+		time.Sleep(time.Second)
+		o.cmd.Process.Signal(syscall.SIGTERM)
+		o.cmd.Wait()
+		if x, err := say(o, "nie", "alone"); err == nil {
+			t.Fatalf("alone bez potwierdzenia: %s", x)
+		}
+		x, err := say(o, o.name, "alone")
+		if err != nil || !strings.Contains(x, "app: komplet danych") {
+			t.Fatalf("alone: %v %s", err, x)
+		}
+		at := time.Now()
+		o.start()
+		wait(t, "praca ostatniego serwera", 60*time.Second, func() bool { _, l, _ := wr.stat(); return l.After(at) && time.Since(l) < time.Second })
+		t.Logf("ostatni serwer przyjmuje zapisy po %v", time.Since(at).Round(100*time.Millisecond))
+		p.start() // dawny główny nie może wrócić jako druga wersja bazy
+		time.Sleep(leaseTTL + margin)
+		if p.status().Leased || len(o.status().State.Nodes) != 1 {
+			t.Fatal("skreślony serwer znów działa")
+		}
+		p.kill()
+		stop()
+		wg.Wait()
+		verify(addr(o), "ostatni serwer")
+
+		// Odbudowa: nowy serwer dostaje pełną kopię.
+		c, _, _ := join(o, "c", "data")
+		wait(t, "przydzielenie bazy", 10*time.Second, func() bool { _, err := say(o, "", "members", "app", o.name+",c"); return err == nil })
+		wait(t, "kopia na nowym serwerze", 60*time.Second, func() bool { return o.status().State.DBs["app"].Sync != "" })
+		name := sh(t, o.dir, "backup", "app")
+		old := sh(t, o.dir, "url", "app")
+
+		// Przepadło wszystko: nowa sieć z samego klucza i kopii.
+		o.kill()
+		c.kill()
+		n, args := mk("n")
+		os.Setenv("JDB_RESCUE", "jdbkey1.zle") // tylko ten test go używa
+		if x, err := say(n, "", append([]string{"init"}, args...)...); err == nil {
+			t.Fatalf("zły klucz przyjęty: %s", x)
+		}
+		os.Setenv("JDB_RESCUE", key)
+		sh(t, append([]string{n.dir, "init"}, args...)...)
+		n.start()
+		wait(t, "nowa sieć", 20*time.Second, func() bool { return n.status().Leased })
+		sh(t, n.dir, "backup-to", "dir:"+filepath.Join(root, "kopie"))
+		if l := sh(t, n.dir, "backups"); !strings.Contains(l, name) {
+			t.Fatalf("nowa sieć nie widzi kopii: %s", l)
+		}
+		wait(t, "odtworzenie", 20*time.Second, func() bool {
+			_, err := say(n, "", "restore", "-port", fmt.Sprint(port), name, "app", "n")
+			return err == nil
+		})
+		wait(t, "odtworzona baza", 60*time.Second, func() bool {
+			s := n.status()
+			return s.Seen[s.State.DBs["app"].Primary].DBs["app"].Primary
+		})
+		u := func(s string) string { x, _ := url.Parse(strings.Split(s, "\n")[0]); return x.User.String() + x.Path }
+		if now := sh(t, n.dir, "url", "app"); u(now) != u(old) {
+			t.Fatal("po odtworzeniu zmieniło się hasło aplikacji")
+		}
+		time.Sleep(time.Second)
+		verify(addr(n), "nowa sieć z klucza")
+		return
+	}
 	wait(t, "pełna kopia na koniec", 90*time.Second, fullAny)
 	stop()
 	wg.Wait()
-	verify := func(u, where string) {
-		c := dial(u)
-		defer c.Close()
-		l, err := c.all(context.Background())
-		if err != nil {
-			t.Fatal(where, err)
-		}
-		have := map[int]bool{}
-		for _, i := range l {
-			have[i] = true
-		}
-		lost := 0
-		for _, w := range []*writer{wa, wb} {
-			for i := range w.ok {
-				if !have[i] {
-					lost++
-				}
-			}
-		}
-		t.Logf("%s: potwierdzone %d, w bazie %d, utracone %d", where, len(wa.ok)+len(wb.ok), len(l), lost)
-		if lost > 0 {
-			t.Errorf("%s: utracono potwierdzone zapisy: %d", where, lost)
-		}
-	}
 	verify(ua, "główny")
 	if part == "quorum" { // kopia zapasowa i odtworzenie jako druga baza
 		sh(t, a.dir, "backup-to", "-keep", "2", "dir:"+filepath.Join(root, "kopie"))

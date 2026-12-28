@@ -101,10 +101,14 @@ func TestPanel(t *testing.T) {
 	code(403, c, "hasło bez HTTPS")
 	c, _, _ = ask(site, "status", nil)
 	code(401, c, "bez sesji")
+	c, _, _ = ask(site, "admin", nil)
+	code(401, c, "opis odzyskiwania bez sesji")
 	in := site
 	in.cookie = sess
 	c, _, st := ask(in, "status", nil)
 	code(200, c, "stan")
+	c, _, _ = ask(in, "admin", nil)
+	code(200, c, "opis odzyskiwania")
 	if s, _ := json.Marshal(st); bytes.Contains(s, []byte("hash")) || bytes.Contains(s, []byte("data_key")) {
 		t.Fatalf("stan zdradza za dużo: %s", s)
 	}

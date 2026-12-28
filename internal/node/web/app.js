@@ -233,14 +233,19 @@ function viewNodes() {
   const need = Math.floor(S.nodes.length / 2) + 1;
   return [h('div.top', {}, h('h1', {}, 'Serwery'), h('span.sp'), btn('Sprawdź aktualizacje', checkUpdate), btn('Dodaj serwer', invite, '.pri', {disabled: !S.quorum})),
     updateNote(),
-    card('Sieć', table(['Serwer', 'Stan', 'Adres', 'Bazy', 'Wersja'], S.nodes.map(n => tr(
+    card('Sieć', table(['Serwer', 'Stan', 'Adres', 'Bazy', 'Wersja', ''], S.nodes.map(n => tr(
       h('span', {}, h('b', {}, n.name), ' ', n.role === 'witness' && h('span.tag', {}, 'świadek'), n.id === S.leader && h('span.tag', {}, 'prowadzi'), n.id === S.node && h('span.tag', {}, 'ten panel')),
       alive(n) ? st('ok', 'działa') : st('err', S.quorum ? 'nie odpowiada' : 'nieznany'),
       n.addr ? h('span.mono', {}, n.addr) : h('span.muted', {}, 'za NAT-em'),
       S.dbs.filter(d => d.members.includes(n.id)).map(d => d.name + (d.primary === n.id ? ' (główny)' : '')).join(', ') || h('span.muted', {}, 'brak'),
-      n.ver ? h('span', {}, n.ver) : h('span.muted', {}, '?'))), 'Brak serwerów')),
+      n.ver ? h('span', {}, n.ver) : h('span.muted', {}, '?'),
+      h('div.act', {}, S.quorum && !alive(n) && btn('Usuń', () => removeNode(n), '.bad')))), 'Brak serwerów')),
+    !S.quorum && h('p', {}, h('a', {href: '#odzyskiwanie', style: 'color:var(--accent)'}, 'Co zrobić, gdy serwery nie wrócą')),
     h('p.muted', {}, `Do pracy potrzeba ${need} z ${S.nodes.length} serwerów, sieć przeżyje więc utratę ${S.nodes.length - need}. ${S.nodes.length % 2 ? '' : 'Dodaj jeszcze jeden: parzysta liczba nie daje dodatkowego bezpieczeństwa.'}`)];
 }
+const removeNode = n => modal('Usunąć serwer ' + n.name + '?', h('div', {},
+  h('p', {}, 'Zrób to tylko, gdy serwer nie wróci. Po chwilowej awarii dołączy sam i uzupełni kopie.'),
+  h('p', {}, 'Bazy stracą na nim kopię. Potem dodaj nowy serwer i wskaż mu bazy przyciskiem Serwery przy każdej z nich.'), passField()), 'Usuń serwer', async f => { await run({cmd: 'remove', node: n.id}, f.get('pass')); toast('Serwer ' + n.name + ' usunięty z sieci.'); }, true);
 function updateNote() {
   const u = S.update, old = S.nodes.filter(n => n.ver !== u?.version).length;
   if (u?.error) return h('div.note.err', {}, h('p', {}, h('b', {}, `Aktualizacja do ${u.version} stanęła. `), u.error + '. Pozostałe serwery zostały przy swojej wersji.'), btn('Zamknij', async () => { try { await run({cmd: 'update-stop'}); refresh(true); } catch (e) { toast(e.message, true); } }));
@@ -287,12 +292,13 @@ function target() {
     setTimeout(loadBackups, 1500);
   });
 }
-const rescue = () => modal('Klucz ratunkowy', h('div', {}, h('p', {}, 'Tylko tym kluczem da się odczytać backupy, gdy przepadną wszystkie serwery. Zapisz go poza nimi, najlepiej w menedżerze haseł.'), passField()), 'Pokaż klucz', async f => { const k = await run({cmd: 'rescue'}, f.get('pass')); modal('Klucz ratunkowy', h('div', {}, copy(k), h('p', {}, 'Kto go ma, odczyta wszystkie backupy.'))); });
+const rescue = () => modal('Klucz ratunkowy', h('div', {}, h('p', {}, 'Tylko tym kluczem da się odczytać backupy, gdy przepadną wszystkie serwery. Zapisz go poza nimi, najlepiej w menedżerze haseł, razem z adresem, kluczem i sekretem miejsca na backupy.'), passField()), 'Pokaż klucz', async f => { const k = await run({cmd: 'rescue'}, f.get('pass')); modal('Klucz ratunkowy', h('div', {}, copy(k), h('p', {}, 'Kto go ma, odczyta wszystkie backupy.'))); });
 const restore = x => modal('Odtwórz backup', h('div', {},
   h('p', {}, `Z backupu ${x.name.split('/')[0]} z ${when(x.time)} powstanie nowa baza. Obecna zostaje bez zmian.`),
-  field('Nazwa nowej bazy', inp('n', '', {required: true, pattern: '[a-z][a-z0-9_]{0,30}', placeholder: 'np. sklep_wczoraj'})), field('Na których serwerach', pickNodes(firstTwo()))), 'Odtwórz', async f => {
+  field('Nazwa nowej bazy', inp('n', '', {required: true, pattern: '[a-z][a-z0-9_]{0,30}', placeholder: 'np. sklep_wczoraj'})), field('Na których serwerach', pickNodes(firstTwo())),
+  h('details', {}, h('summary', {}, 'Port'), field('Port na każdym serwerze', inp('port', '', {type: 'number', min: 1024, max: 65534, placeholder: 'wybierz automatycznie'}), 'Wpisz port utraconej bazy, żeby aplikacje połączyły się bez zmian.'))), 'Odtwórz', async f => {
   const m = f.getAll('m'); if (!m.length) throw new Error('Wybierz co najmniej jeden serwer.');
-  await run({cmd: 'restore', from: x.name, name: f.get('n'), members: m}); toast('Odtwarzam jako ' + f.get('n') + '.');
+  await run({cmd: 'restore', from: x.name, name: f.get('n'), members: m, port: +f.get('port') || 0}); toast('Odtwarzam jako ' + f.get('n') + '.');
 });
 function viewBackups() {
   const b = S.backup, l = Array.isArray(backups) ? [...backups].sort((a, b) => a.time < b.time ? 1 : -1) : [];
@@ -350,8 +356,12 @@ async function servers() {
 }
 const srv = () => net.cloud && btn('Serwer: ' + (net.current()?.name || '?'), servers, '.who');
 
-let doc = null;
-const viewDocs = () => [h('div.top', {}, h('h1', {}, 'Dokumentacja')), doc ??= docs(h, copy, m => toast(m, true))];
+let doc = null, adminDoc = null;
+const docTabs = () => S && h('div.tabs', {}, [['dokumentacja', 'Łączenie aplikacji'], ['odzyskiwanie', 'Awarie i odzyskiwanie']].map(([k, t]) => btn(t, () => { location.hash = k; }, k === view ? '.on' : '')));
+const viewDocs = () => [h('div.top', {}, h('h1', {}, 'Dokumentacja')), docTabs(), doc ??= docs(h, copy, m => toast(m, true))];
+// Tę część serwer daje tylko zalogowanym.
+const viewAdmin = () => [h('div.top', {}, h('h1', {}, 'Dokumentacja')), docTabs(), adminDoc ??= docs(h, copy, m => toast(m, true), {view: 'odzyskiwanie', load: () => api('admin').then(r => r.text), name: 'junk-db-odzyskiwanie.md'})];
+const reading = () => view === 'dokumentacja' ? doc : view === 'odzyskiwanie' ? adminDoc : null;
 // Dokumentację można czytać bez konta.
 function guest() {
   $('#app').replaceChildren(h('header', {}, h('div.logo', {}, h('img', {src: 'icon.svg', alt: ''}), 'junk-db'), h('span.sp'), h('a.btn', {href: '#bazy'}, 'Zaloguj')), h('main.docpage', {}, viewDocs()));
@@ -360,10 +370,10 @@ function guest() {
 
 function draw() {
   if (!S) return;
-  if (!views[view]) view = 'bazy';
-  const body = {bazy: viewDBs, serwery: viewNodes, kopie: viewBackups, konto: viewMe, dokumentacja: viewDocs}[view]();
+  if (!views[view] && view !== 'odzyskiwanie') view = 'bazy';
+  const body = {bazy: viewDBs, serwery: viewNodes, kopie: viewBackups, konto: viewMe, dokumentacja: viewDocs, odzyskiwanie: viewAdmin}[view](), tab = view === 'odzyskiwanie' ? 'dokumentacja' : view;
   $('#app').replaceChildren(h('div.shell', {}, h('header', {}, h('div.logo', {}, h('img', {src: 'icon.svg', alt: ''}), 'junk-db'), h('span.sp'), srv(), btn('Wyloguj', async () => { try { await api('logout', {}); } catch { /* i tak wychodzimy */ } S = null; login(); }, '.who')),
-    h('nav', {'aria-label': 'Menu'}, Object.entries(views).map(([k, t]) => h('a' + (k === view ? '.on' : ''), {href: '#' + k, 'aria-current': k === view ? 'page' : null}, t))),
+    h('nav', {'aria-label': 'Menu'}, Object.entries(views).map(([k, t]) => h('a' + (k === tab ? '.on' : ''), {href: '#' + k, 'aria-current': k === tab ? 'page' : null}, t))),
     h('main', {}, !S.quorum && h('div.note.err', {}, 'Ten serwer nie widzi większości sieci. Zapisy do baz są wstrzymane, a niczego nie da się teraz zmienić.'), body)));
 }
 
@@ -397,15 +407,15 @@ async function refresh(force) {
     S = s;
     // Bez liczników, które rosną cały czas: rysowanie od nowa gubi zaznaczenie i fokus.
     const now = JSON.stringify([s, view], (k, v) => k === 'lsn' ? undefined : k === 'age' ? v >= 0 && v < 10 : v);
-    if (!$('.modal') && (force || now !== drawn && view !== 'dokumentacja')) { drawn = now; draw(); }
+    if (!$('.modal') && (force || now !== drawn && !reading())) { drawn = now; draw(); }
   } catch (e) { if (e.down) { S = null; drawn = ''; down(); } } finally { busy = false; }
 }
 async function start() { drawn = ''; if (!S && view === 'dokumentacja') guest(); await refresh(true); if (S) loadBackups(); }
 addEventListener('hashchange', () => {
   const was = view;
   view = hash();
-  if (view === 'dokumentacja' && was === view) return doc?.go();
-  if (S) { draw(); if (view === 'dokumentacja') doc.go(); else scrollTo(0, 0); } else if (view === 'dokumentacja') guest(); else start();
+  if (was === view && reading()) return reading().go();
+  if (S) { draw(); if (reading()) reading().go(); else scrollTo(0, 0); } else if (view === 'dokumentacja') guest(); else start();
   if (S && view === 'kopie') loadBackups();
 });
 setInterval(() => { if (!document.hidden && !$('form:has([name=u][autocomplete=username]), .docpage')) refresh(); }, 4000);

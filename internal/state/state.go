@@ -123,9 +123,34 @@ var ErrRev = errors.New("stan bazy zmienił się w międzyczasie")
 
 func Hash(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
 
+// Forget usuwa serwer z sieci i ze wszystkich baz. Jeśli baza była na nim główna,
+// przejmuje ją pełna kopia. Bez niej baza zostaje bez głównego i trzeba ją odtworzyć.
+func (s *State) Forget(id string) {
+	delete(s.Nodes, id)
+	for k, d := range s.DBs {
+		gone := func(x string) bool { return x == id }
+		if !slices.Contains(d.Members, id) && !slices.ContainsFunc(d.Public, func(p Public) bool { return p.Node == id }) {
+			continue
+		}
+		d.Members = slices.DeleteFunc(slices.Clone(d.Members), gone)
+		d.Public = slices.DeleteFunc(slices.Clone(d.Public), func(p Public) bool { return p.Node == id })
+		if d.Primary == id && d.Sync != "" {
+			d.Primary, d.Sync = d.Sync, ""
+		}
+		if d.Sync == id {
+			d.Sync = ""
+		}
+		d.Cand, d.Move = "", ""
+		d.Rev++
+		s.DBs[k] = d
+	}
+}
+
 type FSM struct {
 	mu sync.RWMutex
 	s  State
+	// Only: zapis stanu ma zostawić tylko ten serwer (polecenie alone).
+	Only string
 }
 
 func NewFSM() *FSM {
@@ -158,6 +183,8 @@ func (f *FSM) Apply(l *raft.Log) any {
 		f.s.Backup = c.Raw
 	case "token":
 		f.s.Tokens[c.Hash] = *c.Token
+	case "leave":
+		f.s.Forget(c.Text)
 	case "join": // zaproszenie działa raz
 		t, ok := f.s.Tokens[c.Hash]
 		if !ok || c.Now.After(t.Until) || t.Role != c.Node.Role {
@@ -209,7 +236,16 @@ func (f *FSM) Apply(l *raft.Log) any {
 type snap []byte
 
 func (f *FSM) Snapshot() (raft.FSMSnapshot, error) {
-	b, err := json.Marshal(f.Get())
+	s := f.Get()
+	if f.Only != "" {
+		for id := range maps.Clone(s.Nodes) {
+			if id != f.Only {
+				s.Forget(id)
+			}
+		}
+		s.Update = nil
+	}
+	b, err := json.Marshal(s)
 	return snap(b), err
 }
 func (s snap) Release() {}

@@ -121,6 +121,10 @@ Adresem może być dowolne S3 albo **panel junk-cloud**. Wtedy junk-db sam pobie
 
 Kopia jest szyfrowana (AES-256-GCM), zanim opuści serwer. Odtwarzanie zawsze tworzy nową bazę i nigdy nie nadpisuje istniejącej. Nazwa bazy i użytkownika w środku zostają stare, a adres poda `jdb url`. Na razie wracasz do chwili zrobienia kopii, nie do dowolnej minuty.
 
+## Gdy padną serwery
+
+Wymiana jednego serwera, praca na ostatnim ocalałym i odbudowa całej sieci z klucza ratunkowego: [awarie i odzyskiwanie](internal/node/admin.md). To samo jest w panelu, w zakładce Dokumentacja po zalogowaniu.
+
 ## Znane ograniczenia
 
 - **MongoDB** ma kilka własnych zasad:
@@ -130,11 +134,10 @@ Kopia jest szyfrowana (AES-256-GCM), zanim opuści serwer. Odtwarzanie zawsze tw
   - Kopia bez danych pobiera całość, a powrót byłego głównego zwykle wymaga tylko wyrównania. MongoDB potrafi się przy tym zawiesić; junk-db uruchamia ją wtedy ponownie.
   - API SQL i `junkdb.php` jej nie obsługują.
 - MariaDB: były główny po awarii pobiera całą bazę od nowa, co przy dużych bazach potrwa. Połączenia aplikacji nie mają roota.
-- Nie da się jeszcze założyć nowej sieci z samego klucza ratunkowego.
+- Klucza ratunkowego nie da się zmienić w działającej sieci.
 
 - Między ARM a x86 PostgreSQL nie gwarantuje replikacji. W naszej próbie zgadzało się wszystko poza partycjami haszowanymi po wewnętrznym typie `"char"` ([błąd #19587](https://www.postgresql.org/message-id/19587-4416a590531c9c73@postgresql.org)): **nie używaj ich**. Zwykłe `char(n)`, `varchar` i `text` to inne typy.
-- Nie ma jeszcze usuwania serwerów ani baz z sieci.
 
 ## Testy
 
-`sudo dist/install.sh engine`, a potem `test/many.sh mariadb:Power postgres:Quorum mongodb:Freeze` (scenariusze: Power, Freeze, Quorum; potrzebny `chaos.test` obok) uruchamia sieci po trzy serwery, wyrywa im wtyczki i sprawdza, czy nie zginął żaden potwierdzony zapis. `test/access.sh` sprawdza dostęp z zewnątrz, a `test/update.sh` aktualizacje (instaluje junk-db, więc tylko na jednorazowej maszynie).
+`sudo dist/install.sh engine`, a potem `test/many.sh mariadb:Power postgres:Quorum mongodb:Freeze` (scenariusze: Power, Freeze, Quorum, Rescue; potrzebny `chaos.test` obok) uruchamia sieci po trzy serwery, wyrywa im wtyczki i sprawdza, czy nie zginął żaden potwierdzony zapis. `test/access.sh` sprawdza dostęp z zewnątrz, a `test/update.sh` aktualizacje (instaluje junk-db, więc tylko na jednorazowej maszynie).

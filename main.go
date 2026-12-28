@@ -25,9 +25,13 @@ var version = "dev"
 
 const usage = `junk-db KATALOG POLECENIE
 
-  init   -name N -listen A:P [-addr URL] [-pg-bin K]    nowa sieć
+  init   -name N -listen A:P [-addr URL] [-pg-bin K]    nowa sieć; z JDB_RESCUE w środowisku używa
+                                                        starego klucza ratunkowego i odczyta stare kopie
   join   -name N -listen A:P [-addr URL] [-pg-bin K] ZAPROSZENIE
   run                                                   praca (usługa)
+  remove SERWER                                         skreśla serwer, który nie wróci
+  alone                                                 większość serwerów przepadła: zostaje tylko ten
+                                                        (przy zatrzymanej usłudze)
   invite data|witness                                   zaproszenie, ważne godzinę
   status
   create [-engine mariadb|mongodb] [-port P] [-fast] BAZA SERWER[,SERWER…]        pierwszy będzie główny
@@ -124,6 +128,11 @@ func cmd(dir, name string, args []string) error {
 			}
 		} else {
 			c.DataKey = mesh.NewSeed()
+			if k := os.Getenv("JDB_RESCUE"); k != "" {
+				if c.DataKey, err = node.ParseRescue(k); err != nil {
+					return err
+				}
+			}
 			if err := os.WriteFile(filepath.Join(dir, "bootstrap"), nil, 0o600); err != nil {
 				return err
 			}
@@ -155,6 +164,26 @@ func cmd(dir, name string, args []string) error {
 		defer stop()
 		_, e := os.Stat(filepath.Join(dir, "bootstrap"))
 		return n.Run(ctx, e == nil)
+	case "alone":
+		c, err := node.Load(file)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "Na serwerze %s zostanie cała sieć, a pozostałe serwery przestaną do niej należeć.\nRób to tylko, gdy przepadły na zawsze: działające razem dałyby dwie wersje baz.\nPrzepisz nazwę tego serwera:\n", c.Name)
+		var again string
+		if fmt.Scan(&again); again != c.Name {
+			return fmt.Errorf("nazwa się nie zgadza, nic nie zmieniono")
+		}
+		t, err := node.Alone(c)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("%s\nGotowe. Uruchom usługę: sudo systemctl start junk-db\n", t)
+		return nil
+	case "remove":
+		if len(args) == 1 {
+			return ask(node.Req{Cmd: name, Node: args[0]})
+		}
 	case "status":
 		t, err := node.Ask(dir, node.Req{Cmd: "status"})
 		if err != nil {

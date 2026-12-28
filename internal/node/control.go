@@ -207,10 +207,14 @@ func (n *Node) do(q Req) (string, error) {
 		}
 		return strings.TrimSpace(b.String()), nil
 	case "rescue":
-		if n.cfg.Role != "data" {
-			return "", errors.New("świadek nie ma klucza")
+		return n.rescueKey()
+	case "remove":
+		id, err := n.find(q.Node)
+		if err != nil {
+			return "", err
 		}
-		return "jdbkey1." + base64.RawURLEncoding.EncodeToString(n.cfg.DataKey), nil
+		_, err = n.call("leave", id)
+		return "", err
 	case "url":
 		d, ok := n.db(q.Name)
 		if !ok {

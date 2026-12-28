@@ -34,12 +34,13 @@ function paint(h, t, lang) {
 
 const link = /^\[Pobierz [^\]]+\]\(([\w.]+)\)$/;
 
-export function docs(h, copy, fail) {
+// own: rozdział spoza strony, {view, load, name}.
+export function docs(h, copy, fail, own = {view: 'dokumentacja', load: () => read('docs.md'), name: 'junk-db-dokumentacja.md'}) {
   const code = (t, lang) => copy(t, paint(h, t, lang));
   const text = t => {
     const o = []; let i = 0;
     for (const m of t.matchAll(/`([^`]+)`|\*\*([^*]+)\*\*|\[([^\]]+)\]\(([^)]+)\)/g)) {
-      o.push(t.slice(i, m.index), m[1] ? h('code', {}, m[1]) : m[2] ? h('b', {}, m[2]) : h('a', {href: m[4].replace(/^#/, '#dokumentacja/')}, m[3]));
+      o.push(t.slice(i, m.index), m[1] ? h('code', {}, m[1]) : m[2] ? h('b', {}, m[2]) : h('a', {href: m[4].replace(/^#/, `#${own.view}/`)}, m[3]));
       i = m.index + m[0].length;
     }
     return [...o, t.slice(i)];
@@ -55,10 +56,10 @@ export function docs(h, copy, fail) {
   // Całość w jednym pliku, z klasami w środku zamiast odnośników do nich.
   const save = async () => {
     try {
-      let t = await read('docs.md');
+      let t = await own.load();
       for (const [l, n] of [...t.matchAll(new RegExp(link, 'gm'))]) { const c = await read(n); t = t.replace(l, () => 'Plik `' + n + '`:\n\n```' + lang(n) + '\n' + c.trimEnd() + '\n```'); }
       const u = URL.createObjectURL(new Blob([t], {type: 'text/markdown;charset=utf-8'}));
-      h('a', {href: u, download: 'junk-db-dokumentacja.md'}).click();
+      h('a', {href: u, download: own.name}).click();
       setTimeout(() => URL.revokeObjectURL(u), 60000);
     } catch { fail('Nie udało się pobrać dokumentacji. Spróbuj ponownie.'); }
   };
@@ -83,12 +84,12 @@ export function docs(h, copy, fail) {
       } else if (m = l.match(link)) o.push(source(m[1]));
       else if (l.trim()) o.push(h('p', {}, text(l)));
     }
-    return [h('p', {}, h('button', {type: 'button', onclick: save}, 'Pobierz całość jako .md')), h('div.toc', {}, toc.map(([id, t]) => h('a', {href: '#dokumentacja/' + id}, t))), ...o.flat()];
+    return [h('p', {}, h('button', {type: 'button', onclick: save}, 'Pobierz całość jako .md')), h('div.toc', {}, toc.map(([id, t]) => h('a', {href: `#${own.view}/` + id}, t))), ...o.flat()];
   };
   const box = h('div.b.doc', {}, 'Wczytuję…');
   const el = h('section.card', {}, box);
   el.go = () => { const x = document.getElementById('d-' + decodeURIComponent(location.hash.split('/')[1] || '')); if (x) x.scrollIntoView(); else scrollTo(0, 0); };
-  el.load = () => read('docs.md')
+  el.load = () => own.load()
     .then(t => { box.replaceChildren(...render(t)); el.ready = true; el.go(); }).catch(() => { box.replaceChildren('Nie udało się wczytać dokumentacji. Próbuję dalej…'); setTimeout(el.load, 5000); });
   el.load();
   return el;

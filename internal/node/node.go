@@ -199,9 +199,29 @@ func (l layer) Dial(a raft.ServerAddress, _ time.Duration) (net.Conn, error) {
 }
 
 func (n *Node) startRaft(bootstrap bool) error {
+	c, st, sn, err := n.stores()
+	if err != nil {
+		return err
+	}
+	tr := raft.NewNetworkTransport(layer{n}, 3, 8*time.Second, io.Discard)
+	if bootstrap {
+		if err := raft.BootstrapCluster(c, st, st, sn, tr, n.only()); err != nil && !errors.Is(err, raft.ErrCantBootstrap) {
+			return err
+		}
+	}
+	n.raft, err = raft.NewRaft(c, n.fsm, st, st, sn, tr)
+	return err
+}
+
+// only: sieć złożona z samego tego serwera.
+func (n *Node) only() raft.Configuration {
+	return raft.Configuration{Servers: []raft.Server{{ID: raft.ServerID(n.mesh.ID), Address: raft.ServerAddress(n.mesh.ID)}}}
+}
+
+func (n *Node) stores() (*raft.Config, *raftboltdb.BoltStore, *raft.FileSnapshotStore, error) {
 	dir := filepath.Join(n.cfg.Dir, "raft")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+		return nil, nil, nil, err
 	}
 	c := raft.DefaultConfig()
 	c.LocalID = raft.ServerID(n.mesh.ID)
@@ -211,20 +231,10 @@ func (n *Node) startRaft(bootstrap bool) error {
 	c.LogLevel = "ERROR"
 	st, err := raftboltdb.NewBoltStore(filepath.Join(dir, "log.db"))
 	if err != nil {
-		return err
+		return nil, nil, nil, err
 	}
 	sn, err := raft.NewFileSnapshotStore(dir, 2, io.Discard)
-	if err != nil {
-		return err
-	}
-	tr := raft.NewNetworkTransport(layer{n}, 3, 8*time.Second, io.Discard)
-	if bootstrap {
-		if err := raft.BootstrapCluster(c, st, st, sn, tr, raft.Configuration{Servers: []raft.Server{{ID: c.LocalID, Address: raft.ServerAddress(n.mesh.ID)}}}); err != nil && !errors.Is(err, raft.ErrCantBootstrap) {
-			return err
-		}
-	}
-	n.raft, err = raft.NewRaft(c, n.fsm, st, st, sn, tr)
-	return err
+	return c, st, sn, err
 }
 
 // Run działa do końca ctx. bootstrap zakłada nową sieć.
@@ -351,7 +361,7 @@ func (n *Node) handle(from string, h mesh.Header, c net.Conn) {
 		n.serveMongo(from, h.Arg, c)
 	case "db":
 		n.serveDB(from, h.Arg, c)
-	case "beat", "beat-view", "apply", "join":
+	case "beat", "beat-view", "apply", "join", "leave":
 		defer c.Close()
 		c.SetDeadline(time.Now().Add(12 * time.Second))
 		r, err := n.leader(from, h.Kind, json.NewDecoder(io.LimitReader(c, 1<<20)))
@@ -420,6 +430,12 @@ func (n *Node) leader(from, kind string, d *json.Decoder) (r reply, err error) {
 		}
 		if err == nil && q.Node.Role == "data" {
 			r.Key = n.cfg.DataKey // świadek pośredniczący sam go nie ma
+		}
+		return
+	case "leave":
+		var id string
+		if err = d.Decode(&id); err == nil {
+			err = n.removeNode(id)
 		}
 		return
 	case "apply":
@@ -724,6 +740,9 @@ func (n *Node) fits(engine string, ids []string) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for _, id := range ids {
+		if _, ok := n.others[id]; !ok {
+			return fmt.Errorf("serwer %s jeszcze się nie odezwał, spróbuj za chwilę", n.view.Nodes[id].Name)
+		}
 		if !n.others[id].Mongo {
 			return fmt.Errorf("na serwerze %s nie ma MongoDB. Zainstaluj ją tam raz: curl -fsSL https://github.com/krzysztofchojka/junk-db/releases/latest/download/get.sh | sudo sh -s engine", n.view.Nodes[id].Name)
 		}

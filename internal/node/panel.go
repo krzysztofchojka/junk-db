@@ -32,6 +32,11 @@ import (
 // Panel to statyczna strona i to API. Strona może leżeć gdziekolwiek (u nas na
 // Cloudflare); każdy serwer podaje też jej kopię pod własnym adresem.
 
+// Opis odzyskiwania dostają tylko zalogowani.
+//
+//go:embed admin.md
+var adminDoc string
+
 //go:embed web
 var webFiles embed.FS
 
@@ -266,6 +271,8 @@ func (p *panel) route(w http.ResponseWriter, r *http.Request, ours bool) (any, e
 		switch path {
 		case "status":
 			return p.status(a), nil
+		case "admin":
+			return map[string]string{"text": adminDoc}, nil
 		case "job":
 			return p.poll(r.URL.Query().Get("id"))
 		}
@@ -691,7 +698,7 @@ func (p *panel) do(a account, in panelReq) (any, error) {
 	q := in.Do
 	switch q.Cmd {
 	case "public-off", "ca", "create", "restore", "members", "switch", "url", "backup", "backups", "invite", "update-check", "update-stop":
-	case "backup-to", "drop", "rescue", "update", "public":
+	case "backup-to", "drop", "rescue", "update", "public", "remove":
 		if err := p.confirm(a, in.Pass); err != nil {
 			return nil, err
 		}
