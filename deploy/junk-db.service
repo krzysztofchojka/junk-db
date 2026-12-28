@@ -2,6 +2,8 @@
 Description=junk-db: bazy danych odporne na awarię serwera
 After=network-online.target
 Wants=network-online.target
+# VPN bywa gotowy później niż sieć: próbuj bez końca.
+StartLimitIntervalSec=0
 
 [Service]
 User=junkdb
@@ -13,6 +15,11 @@ RestartSec=2
 KillMode=mixed
 TimeoutStopSec=60
 LimitNOFILE=65536
+# Gdy brakuje zasobów, ustępujemy innym usługom na tym serwerze.
+CPUWeight=50
+IOWeight=50
+OOMScoreAdjust=300
+TasksMax=1024
 UMask=0077
 NoNewPrivileges=true
 PrivateTmp=true

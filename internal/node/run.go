@@ -61,12 +61,16 @@ func (n *Node) sync() {
 		dir := filepath.Join(n.cfg.Dir, "db", name)
 		r := &run{n: n, name: name, pg: &pg.PG{Bin: n.cfg.PgBin, Lib: n.cfg.PgLib, Dir: dir, Name: name, Node: n.mesh.ID, Port: d.Port + n.cfg.Shift, Sec: sec}}
 		if err := r.listen(d); err != nil {
-			log.Printf("%s: %v", name, err)
+			if n.bad[name] != err.Error() {
+				log.Printf("%s: %v", name, err)
+			}
+			n.bad[name] = err.Error()
 			for _, l := range r.lis {
 				l.Close()
 			}
 			continue
 		}
+		delete(n.bad, name)
 		n.runs[name] = r
 		go r.loop()
 		go r.guard()

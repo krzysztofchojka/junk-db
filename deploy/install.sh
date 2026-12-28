@@ -3,7 +3,9 @@
 # pakietów PostgreSQL, które już są w systemie.
 #   install.sh init -name N -listen A:P [-addr URL]
 #   install.sh join -name N -listen A:P [-addr URL] ZAPROSZENIE
-#   install.sh update
+#   install.sh update          nowa wersja programu
+#   install.sh engine          sam PostgreSQL, bez usługi
+# Limity dla serwera, na którym działa coś jeszcze: JDB_MEM=3G JDB_CPU=150%.
 # Świadek: JDB_WITNESS=1 pomija PostgreSQL.
 set -eu
 die() { echo "Błąd: $*" >&2; exit 1; }
@@ -14,7 +16,8 @@ here=$(cd "$(dirname "$0")" && pwd); PG=18
 arch=$(dpkg --print-architecture)
 case "$arch" in amd64|arm64) ;; *) die "nieobsługiwany procesor: $arch";; esac
 [ $# -gt 0 ] || die "podaj init, join albo update"
-[ "$1" = update ] || [ ! -e /var/lib/junk-db/config.json ] || die "ten serwer jest już w sieci junk-db"
+case "$1" in init|join|update|engine) ;; *) die "nieznane polecenie: $1";; esac
+[ "$1" = update ] || [ "$1" = engine ] || [ ! -e /var/lib/junk-db/config.json ] || die "ten serwer jest już w sieci junk-db"
 
 need=
 command -v curl >/dev/null || need="$need curl"
@@ -52,6 +55,7 @@ postgres() {
   "$root/usr/lib/postgresql/$PG/bin/postgres" --version
 }
 
+if [ "$1" = engine ]; then ( postgres ); exit; fi
 bin=$here/junk-db-linux-$arch
 [ -f "$bin" ] || die "brak pliku $bin"
 [ -n "${JDB_WITNESS:-}" ] || [ "$1" = update ] || ( postgres )
@@ -64,6 +68,10 @@ if [ "$1" != update ]; then
   set -- "$c" -pg-bin "$root/usr/lib/postgresql/$PG/bin" -pg-lib "$root/usr/lib/$(uname -m)-linux-gnu" "$@"
   # setpriv nie zostawia haseł ani środowiska roota
   setpriv --reuid junkdb --regid junkdb --init-groups /usr/local/bin/junk-db /var/lib/junk-db "$@"
+fi
+if [ -n "${JDB_MEM:-}${JDB_CPU:-}" ]; then
+  mkdir -p /etc/systemd/system/junk-db.service.d
+  { echo "[Service]"; [ -z "${JDB_MEM:-}" ] || printf 'MemoryMax=%s\nMemorySwapMax=0\n' "$JDB_MEM"; [ -z "${JDB_CPU:-}" ] || echo "CPUQuota=$JDB_CPU"; } > /etc/systemd/system/junk-db.service.d/limity.conf
 fi
 systemctl daemon-reload
 systemctl enable -q junk-db

@@ -109,6 +109,7 @@ type Node struct {
 	view   state.State // stan z ostatniej odpowiedzi lidera
 	lease  time.Time
 	runs   map[string]*run
+	bad    map[string]string   // bazy, których nie da się tu uruchomić, i powód
 	seen   map[string]NodeStat // tylko lider
 	grant  map[string]time.Time
 	leadAt time.Time // zero = nie jestem gotowym liderem
@@ -119,7 +120,7 @@ func New(cfg *Config) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	n := &Node{cfg: cfg, mesh: m, fsm: state.NewFSM(), in: make(chan net.Conn), runs: map[string]*run{},
+	n := &Node{cfg: cfg, mesh: m, fsm: state.NewFSM(), in: make(chan net.Conn), runs: map[string]*run{}, bad: map[string]string{},
 		seen: map[string]NodeStat{}, grant: map[string]time.Time{}}
 	m.Peers, m.Handle = n.peers, n.handle
 	return n, nil
@@ -389,6 +390,9 @@ func (n *Node) beat() {
 	n.mu.Lock()
 	for k, r := range n.runs {
 		b.DBs[k] = r.stat()
+	}
+	for k, e := range n.bad {
+		b.DBs[k] = DBStat{Error: e}
 	}
 	n.mu.Unlock()
 	sent := time.Now()

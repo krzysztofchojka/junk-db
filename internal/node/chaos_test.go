@@ -43,8 +43,12 @@ var nextPort atomic.Int32
 
 // Poniżej zakresu portów tymczasowych, żeby nikt nie zajął ich w trakcie testu.
 func freePort(t *testing.T) int {
-	for range 500 {
-		p := 20000 + os.Getpid()%5000 + int(nextPort.Add(20))
+	base, err := strconv.Atoi(os.Getenv("JDB_TEST_PORT")) // różny dla testów uruchamianych obok siebie
+	if err != nil {
+		base = 20000
+	}
+	for range 50 {
+		p := base + int(nextPort.Add(20))
 		if l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", p)); err == nil {
 			l.Close()
 			return p
@@ -67,9 +71,13 @@ func (p *proc) start() {
 	f.Close()
 }
 
+// postmaster sprawdza katalog procesu: numer ze starego pliku mógł już trafić do cudzego programu.
 func (p *proc) postmaster() int {
 	b, _ := os.ReadFile(filepath.Join(p.dir, "db/app/data/postmaster.pid"))
 	i, _ := strconv.Atoi(strings.SplitN(string(b), "\n", 2)[0])
+	if d, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", i)); err != nil || d != filepath.Join(p.dir, "db/app/data") {
+		return 0
+	}
 	return i
 }
 
@@ -167,6 +175,9 @@ func chaos(t *testing.T, part string) {
 		t.Fatal(err)
 	}
 	build.Do(func() {
+		if bin = os.Getenv("JDB_BIN"); bin != "" {
+			return
+		}
 		bin = filepath.Join(os.TempDir(), fmt.Sprintf("junk-db-test-%d", os.Getpid()))
 		if o, err := exec.Command("go", "build", "-race", "-o", bin, "../..").CombinedOutput(); err != nil {
 			t.Errorf("%v %s", err, o)
@@ -221,7 +232,8 @@ func chaos(t *testing.T, part string) {
 	full := func() bool { d := a.status().State.DBs["app"]; return d.Sync != "" }
 	fullAny := func() bool {
 		for _, p := range ps {
-			if d := p.status().State.DBs["app"]; d.Sync != "" {
+			// Dopiero co wznowiony serwer zna jeszcze stary stan, stąd dzierżawa.
+			if s := p.status(); s.Leased && s.State.DBs["app"].Sync != "" && s.Seen[s.State.DBs["app"].Primary].DBs["app"].Primary {
 				return true
 			}
 		}
@@ -371,7 +383,7 @@ func chaos(t *testing.T, part string) {
 
 func TestMain(m *testing.M) {
 	c := m.Run()
-	if bin != "" {
+	if os.Getenv("JDB_BIN") == "" && bin != "" {
 		os.Remove(bin)
 	}
 	os.Exit(c)

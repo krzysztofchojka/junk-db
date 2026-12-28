@@ -162,5 +162,13 @@ func show(t string) error {
 	for _, d := range s.State.DBs {
 		fmt.Fprintf(w, "%s\t%d, %d\t%s\t%s\n", d.Name, d.Port, d.ReadPort, who(d.Primary), who(d.Sync))
 	}
-	return w.Flush()
+	w.Flush()
+	for id, x := range s.Seen {
+		for name, d := range x.DBs {
+			if d.Error != "" {
+				fmt.Printf("\nUwaga: %s na %s: %s\n", name, who(id), d.Error)
+			}
+		}
+	}
+	return nil
 }
