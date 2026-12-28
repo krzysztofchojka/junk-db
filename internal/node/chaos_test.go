@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -334,7 +335,19 @@ func chaos(t *testing.T, part string) {
 		moves("druga wyrwana wtyczka", (*proc).kill, (*proc).start)
 	case "freeze":
 		moves("zawieszony program", func(p *proc) { p.cmd.Process.Signal(syscall.SIGSTOP) }, func(p *proc) { p.cmd.Process.Signal(syscall.SIGCONT) })
-		moves("planowane przełączenie", func(p *proc) { o, _ := other(p); sh(t, p.dir, "switch", "app", o.name) }, func(*proc) {})
+		moves("planowane przełączenie", func(p *proc) { o, _ := other(p); sh(t, p.dir, "switch", "app", o.name) }, func(p *proc) {
+			at := time.Now()
+			wait(t, "pełna kopia po przełączeniu", 60*time.Second, fullAny)
+			t.Logf("dawny główny znów pełną kopią po %v", time.Since(at).Round(100*time.Millisecond))
+			// Czyste przełączenie nie może kosztować pobierania całej bazy.
+			b, _ := os.ReadFile(p.dir + ".log")
+			if i := bytes.LastIndex(b, []byte("odłożone")); i > 0 {
+				t.Errorf("przełączenie nie poszło za pierwszym razem: %s", b[max(0, i-200):])
+			}
+			if n := bytes.Count(b, []byte("wracam jako kopia")); n > 1 { // raz po zawieszeniu
+				t.Errorf("dawny główny wstał jeszcze raz (%d)", n)
+			}
+		})
 	case "quorum":
 		wait(t, "pełna kopia", 90*time.Second, fullAny)
 		p := primary()

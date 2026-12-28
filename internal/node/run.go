@@ -50,6 +50,7 @@ type run struct {
 	gone     bool       // baza usunięta, trwa sprzątanie; pod n.mu
 	saving   sync.Mutex // trwa kopia zapasowa
 	busy     sync.Mutex // trzyma je krok w toku
+	changed  time.Time  // ostatnia własna zmiana stanu; pod busy
 	lis      []net.Listener
 }
 
@@ -197,7 +198,21 @@ func (r *run) note(up, primary bool, s engine.Status) {
 	r.mu.Unlock()
 }
 
+// put zapisuje zmianę w sieci. Następny krok poczeka na stan nowszy od niej:
+// ze starym dawny główny wstawałby jeszcze raz i zaczynał przełączanie od nowa.
+func (r *run) put(d state.DB) error {
+	err := r.n.apply(state.Cmd{Op: "db", DB: &d})
+	r.changed = time.Now()
+	return err
+}
+
 func (r *run) step() error {
+	r.n.mu.Lock()
+	sent := r.n.lease.Add(-leaseTTL)
+	r.n.mu.Unlock()
+	if r.n.leased() && !sent.After(r.changed) {
+		return nil
+	}
 	d, ok := r.db()
 	me := r.n.mesh.ID
 	if !ok {
@@ -306,7 +321,7 @@ func (r *run) asPrimary(ctx context.Context, d state.DB) error {
 			if r.fails >= 3 && d.Sync != "" { // silnik nie wstaje, oddaj bazę kopii
 				log.Printf("%s: silnik nie wstaje, oddaję bazę kopii", r.name)
 				d.Primary, d.Sync, d.Cand, d.Move = d.Sync, "", "", ""
-				return errors.Join(err, r.n.apply(state.Cmd{Op: "db", DB: &d}))
+				return errors.Join(err, r.put(d))
 			}
 			return err
 		}
@@ -333,7 +348,7 @@ func (r *run) asPrimary(ctx context.Context, d state.DB) error {
 			}
 		}
 		d.Ready = true
-		return r.n.apply(state.Cmd{Op: "db", DB: &d})
+		return r.put(d)
 	}
 	if d.Move != "" {
 		return r.move(d)
@@ -366,7 +381,7 @@ func (r *run) keepSync(ctx context.Context, d state.DB, s engine.Status) error {
 	}
 	alone := func() error {
 		d.Sync = ""
-		if err := r.n.apply(state.Cmd{Op: "db", DB: &d}); err != nil { // nowy Rev unieważnia też zgłoszenia w drodze
+		if err := r.put(d); err != nil { // nowy Rev unieważnia też zgłoszenia w drodze
 			return err
 		}
 		return r.pg.SetSync(ctx, "")
@@ -418,7 +433,7 @@ func (r *run) keepSync(ctx context.Context, d state.DB, s engine.Status) error {
 			if x.Sync && s.LSN-x.Lag >= target {
 				d.Sync = x.Name
 				log.Printf("%s: kopia %.8s ma komplet, zapisy są w dwóch miejscach", r.name, x.Name)
-				return r.n.apply(state.Cmd{Op: "db", DB: &d})
+				return r.put(d)
 			}
 			time.Sleep(100 * time.Millisecond)
 		}
@@ -456,7 +471,7 @@ func (r *run) peer(id string) (DBStat, bool) {
 func (r *run) keepSemi(ctx context.Context, d state.DB, s engine.Status) error {
 	alone := func() error {
 		d.Sync, d.Cand, r.target, r.lost = "", "", 0, time.Time{}
-		if err := r.n.apply(state.Cmd{Op: "db", DB: &d}); err != nil {
+		if err := r.put(d); err != nil {
 			return err
 		}
 		return r.pg.SetSync(ctx, "")
@@ -482,7 +497,7 @@ func (r *run) keepSemi(ctx context.Context, d state.DB, s engine.Status) error {
 			}
 		}
 		if d.Cand != "" {
-			return r.n.apply(state.Cmd{Op: "db", DB: &d})
+			return r.put(d)
 		}
 		return nil
 	}
@@ -518,7 +533,7 @@ func (r *run) keepSemi(ctx context.Context, d state.DB, s engine.Status) error {
 	r.target = 0
 	d.Sync, d.Cand = id, ""
 	log.Printf("%s: kopia %.8s ma komplet, zapisy są w dwóch miejscach", r.name, id)
-	return r.n.apply(state.Cmd{Op: "db", DB: &d})
+	return r.put(d)
 }
 
 // drain wstrzymuje zapisy i czeka, aż kopia odbierze ostatni.
@@ -547,7 +562,7 @@ func (r *run) drain(m *maria.Maria, to string) error {
 func (r *run) move(d state.DB) error {
 	if d.Move != d.Sync {
 		d.Move = ""
-		return errors.Join(errors.New("przełączenie anulowane: ta kopia nie ma kompletu danych"), r.n.apply(state.Cmd{Op: "db", DB: &d}))
+		return errors.Join(errors.New("przełączenie anulowane: ta kopia nie ma kompletu danych"), r.put(d))
 	}
 	r.open.Store(false)
 	if m, ok := r.pg.(*maria.Maria); ok {
@@ -560,7 +575,7 @@ func (r *run) move(d state.DB) error {
 	}
 	r.note(false, false, engine.Status{})
 	d.Primary, d.Sync, d.Cand, d.Move = d.Move, "", "", ""
-	return r.n.apply(state.Cmd{Op: "db", DB: &d})
+	return r.put(d)
 }
 
 func (r *run) asReplica(ctx context.Context, d state.DB) error {
