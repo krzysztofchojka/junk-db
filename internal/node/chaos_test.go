@@ -21,6 +21,9 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 // Prawdziwe procesy i prawdziwy PostgreSQL. Wymaga JDB_PG_BIN (i ewentualnie JDB_PG_LIB).
@@ -76,10 +79,24 @@ func (p *proc) start() {
 }
 
 func isMaria() bool { return os.Getenv("JDB_ENGINE") == "mariadb" }
+func isMongo() bool { return os.Getenv("JDB_ENGINE") == "mongodb" }
 
-// dial zamienia adres z polecenia url na połączenie database/sql.
-func dial(u string) *sql.DB {
+// client: to samo w SQL i w MongoDB: tabela liczb.
+type client struct {
+	sql *sql.DB
+	col *mongo.Collection
+}
+
+func dial(u string) client {
 	name := "pgx"
+	if isMongo() {
+		x, _ := url.Parse(u)
+		c, err := mongo.Connect(options.Client().ApplyURI(u).SetMaxPoolSize(1).SetServerSelectionTimeout(22 * time.Second))
+		if err != nil {
+			panic(err)
+		}
+		return client{col: c.Database(strings.Trim(x.Path, "/")).Collection("t")}
+	}
 	if isMaria() {
 		x, _ := url.Parse(u)
 		pw, _ := x.User.Password()
@@ -90,7 +107,64 @@ func dial(u string) *sql.DB {
 		panic(err)
 	}
 	d.SetMaxOpenConns(1)
-	return d
+	return client{sql: d}
+}
+
+func (c client) Close() {
+	if c.sql != nil {
+		c.sql.Close()
+		return
+	}
+	ctx, stop := context.WithTimeout(context.Background(), time.Second)
+	defer stop()
+	c.col.Database().Client().Disconnect(ctx)
+}
+
+func (c client) create(ctx context.Context) (err error) {
+	if c.sql != nil {
+		_, err = c.sql.ExecContext(ctx, "create table t(i int primary key)")
+		return
+	}
+	return c.col.Database().CreateCollection(ctx, "t")
+}
+
+func (c client) add(ctx context.Context, i int) (err error) {
+	if c.sql != nil {
+		_, err = c.sql.ExecContext(ctx, fmt.Sprintf("insert into t values(%d)", i))
+		return
+	}
+	_, err = c.col.InsertOne(ctx, bson.D{{Key: "_id", Value: i}})
+	return
+}
+
+func (c client) all(ctx context.Context) (l []int, err error) {
+	if c.sql == nil {
+		cur, err := c.col.Find(ctx, bson.D{})
+		if err != nil {
+			return nil, err
+		}
+		var r []struct {
+			I int `bson:"_id"`
+		}
+		err = cur.All(ctx, &r)
+		for _, x := range r {
+			l = append(l, x.I)
+		}
+		return l, err
+	}
+	rows, err := c.sql.QueryContext(ctx, "select i from t")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var i int
+		if err := rows.Scan(&i); err != nil {
+			return nil, err
+		}
+		l = append(l, i)
+	}
+	return l, rows.Err()
 }
 
 // postmaster sprawdza katalog procesu: numer ze starego pliku mógł już trafić do cudzego programu.
@@ -100,12 +174,16 @@ func (p *proc) postmaster() int {
 		return 0
 	}
 	f := "data/postmaster.pid"
-	if isMaria() {
+	cwd := filepath.Join(l[0], "data")
+	if isMaria() || isMongo() {
 		f = "pid"
+	}
+	if isMongo() {
+		cwd = l[0]
 	}
 	b, _ := os.ReadFile(filepath.Join(l[0], f))
 	i, _ := strconv.Atoi(strings.SplitN(string(b), "\n", 2)[0])
-	if d, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", i)); err != nil || d != filepath.Join(l[0], "data") {
+	if d, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", i)); err != nil || d != cwd {
 		return 0
 	}
 	return i
@@ -159,7 +237,7 @@ func (w *writer) run(ctx context.Context, addr string, base int) {
 	defer c.Close()
 	for i := base; ctx.Err() == nil; i++ {
 		q, cancel := context.WithTimeout(ctx, 25*time.Second)
-		_, err := c.ExecContext(q, fmt.Sprintf("insert into t values(%d)", i))
+		err := c.add(q, i)
 		cancel()
 		if err != nil {
 			time.Sleep(50 * time.Millisecond)
@@ -185,10 +263,10 @@ var build sync.Once
 
 func chaos(t *testing.T, part string) {
 	pgbin, eng := os.Getenv("JDB_PG_BIN"), "postgres"
-	if isMaria() {
-		eng = "mariadb"
+	if isMaria() || isMongo() {
+		eng = os.Getenv("JDB_ENGINE")
 	}
-	if pgbin == "" && !isMaria() {
+	if pgbin == "" && eng == "postgres" {
 		t.Skip("brak JDB_PG_BIN")
 	}
 	root, err := os.MkdirTemp("", "jdb") // t.TempDir ma za długą ścieżkę dla gniazd
@@ -234,7 +312,7 @@ func chaos(t *testing.T, part string) {
 		p := &proc{t: t, dir: filepath.Join(root, name), name: name}
 		ps[name] = p
 		l := fmt.Sprintf("127.0.0.1:%d", freePort(t))
-		a := []string{"-name", name, "-listen", l, "-pg-bin", pgbin, "-pg-lib", os.Getenv("JDB_PG_LIB"), "-maria", os.Getenv("JDB_MARIA")}
+		a := []string{"-name", name, "-listen", l, "-pg-bin", pgbin, "-pg-lib", os.Getenv("JDB_PG_LIB"), "-maria", os.Getenv("JDB_MARIA"), "-mongo", os.Getenv("JDB_MONGO")}
 		if name == "b" { // jedna maszyna, więc porty baz nie mogą się pokrywać
 			a = append(a, "-port-shift", "10")
 		}
@@ -260,7 +338,14 @@ func chaos(t *testing.T, part string) {
 	b, w := ps["b"], ps["w"]
 
 	port := freePort(t)
-	sh(t, a.dir, "create", "-engine", eng, "-port", fmt.Sprint(port), "app", "a,b")
+	var out []byte
+	wait(t, "utworzenie bazy", 20*time.Second, func() bool { // a musi najpierw poznać wersje wszystkich
+		out, err = exec.Command(bin, a.dir, "create", "-engine", eng, "-port", fmt.Sprint(port), "app", "a,b").CombinedOutput()
+		return err == nil || !strings.Contains(string(out), "najpierw wszystkie")
+	})
+	if err != nil {
+		t.Fatalf("create: %s", out)
+	}
 	full := func() bool { d := a.status().State.DBs["app"]; return d.Sync != "" }
 	fullAny := func() bool {
 		for _, p := range ps {
@@ -283,7 +368,7 @@ func chaos(t *testing.T, part string) {
 	}
 	ua, ub := addr(a), addr(b)
 	c := dial(ua)
-	if _, err := c.ExecContext(ctx, "create table t(i int primary key)"); err != nil {
+	if err := c.create(ctx); err != nil {
 		t.Fatal(err)
 	}
 	c.Close()
@@ -333,6 +418,15 @@ func chaos(t *testing.T, part string) {
 	case "power":
 		moves("wyrwana wtyczka", (*proc).kill, (*proc).start)
 		moves("druga wyrwana wtyczka", (*proc).kill, (*proc).start)
+		if isMongo() { // MongoDB potrafi zawiesić się przy wyrównywaniu danych
+			wait(t, "pełna kopia przed zawieszeniem", 90*time.Second, fullAny)
+			o, _ := other(primary())
+			old := o.postmaster()
+			syscall.Kill(old, syscall.SIGSTOP)
+			at := wait(t, "ponowny start zawieszonej kopii", 60*time.Second, func() bool { i := o.postmaster(); return i > 0 && i != old })
+			t.Logf("zawieszona kopia uruchomiona ponownie po %v", at.Round(time.Second))
+			wait(t, "główny bez zawieszonej kopii", 5*time.Second, func() bool { _, l, _ := wa.stat(); return time.Since(l) < time.Second })
+		}
 	case "freeze":
 		moves("zawieszony program", func(p *proc) { p.cmd.Process.Signal(syscall.SIGSTOP) }, func(p *proc) { p.cmd.Process.Signal(syscall.SIGCONT) })
 		moves("planowane przełączenie", func(p *proc) { o, _ := other(p); sh(t, p.dir, "switch", "app", o.name) }, func(p *proc) {
@@ -378,6 +472,27 @@ func chaos(t *testing.T, part string) {
 		o.start()
 		wait(t, "powrót po utracie większości", 60*time.Second, func() bool { _, l, _ := wa.stat(); return l.After(m1) && time.Since(l) < time.Second })
 
+		// Padają oba serwery z danymi, wraca tylko główny: ma wszystko, więc rusza sam.
+		wait(t, "pełna kopia przed podwójną awarią", 90*time.Second, fullAny)
+		p = primary()
+		o, _ = other(p)
+		_, wr := other(o)
+		p.kill()
+		o.kill()
+		p.start()
+		at := time.Now()
+		wait(t, "praca głównego bez kopii", 60*time.Second, func() bool { _, l, _ := wr.stat(); return l.After(at) && time.Since(l) < time.Second })
+		t.Logf("po awarii obu główny pracuje sam, przerwa w zapisie %v", time.Since(at).Round(100*time.Millisecond))
+		o.start()
+		wait(t, "powrót kopii", 40*time.Second, func() bool {
+			s := o.status()
+			for id, x := range s.Seen {
+				if s.State.Nodes[id].Name == o.name && time.Since(x.Seen) < 3*time.Second && x.DBs["app"].Recv {
+					return s.Leased
+				}
+			}
+			return false
+		})
 	}
 	wait(t, "pełna kopia na koniec", 90*time.Second, fullAny)
 	stop()
@@ -385,19 +500,8 @@ func chaos(t *testing.T, part string) {
 	verify := func(u, where string) {
 		c := dial(u)
 		defer c.Close()
-		rows, err := c.Query("select i from t")
+		l, err := c.all(context.Background())
 		if err != nil {
-			t.Fatal(where, err)
-		}
-		var l []int
-		for rows.Next() {
-			var i int
-			if err := rows.Scan(&i); err != nil {
-				t.Fatal(where, err)
-			}
-			l = append(l, i)
-		}
-		if err := rows.Err(); err != nil {
 			t.Fatal(where, err)
 		}
 		have := map[int]bool{}
@@ -437,11 +541,12 @@ func chaos(t *testing.T, part string) {
 		if out, err := exec.Command(bin, p.dir, "members", "app", o.name).CombinedOutput(); err == nil {
 			t.Fatalf("odebrano bazę głównemu: %s", out)
 		}
+		ctx2 := context.Background()
 		trash := func(p *proc) int { l, _ := filepath.Glob(filepath.Join(p.dir, "kosz/app*")); return len(l) }
 		sh(t, p.dir, "members", "app", p.name)
 		wait(t, "kopia w koszu", 30*time.Second, func() bool { return trash(o) == 1 })
 		c := dial(addr(o))
-		if _, err := c.Exec("insert into t values(-1)"); err != nil { // zapis nie może już czekać na odjętą kopię
+		if err := c.add(ctx2, -1); err != nil { // zapis nie może już czekać na odjętą kopię
 			t.Fatal(err)
 		}
 		c.Close()
@@ -457,7 +562,7 @@ func chaos(t *testing.T, part string) {
 		time.Sleep(3 * time.Second)
 		wait(t, "nowa baza o tej samej nazwie", 60*time.Second, fullAny)
 		c = dial(addr(o))
-		if _, err := c.Exec("create table t(i int primary key)"); err != nil {
+		if err := c.create(ctx2); err != nil {
 			t.Fatalf("nowa baza nie jest pusta: %v", err)
 		}
 		c.Close()

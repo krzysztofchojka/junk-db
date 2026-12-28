@@ -2,7 +2,7 @@
 
 **Bazy danych, które przeżywają awarię serwera.** Aplikacja łączy się z `127.0.0.1`, a junk-db pilnuje kopii na innych serwerach i sam przełącza na nie, gdy główny padnie. Rodzeństwo [junk-cloud](https://github.com/krzysztofchojka/junk-cloud).
 
-> Wersja 0.4, wczesna. Działają PostgreSQL 18 i MariaDB 11.8. **Nie trzymaj tu jeszcze jedynej kopii danych.**
+> Wersja 0.5, wczesna. Działają PostgreSQL 18, MariaDB 11.8 i MongoDB 8.0. **Nie trzymaj tu jeszcze jedynej kopii danych.**
 
 ## Jak to działa
 
@@ -95,6 +95,7 @@ Bez `-addr` serwer jest traktowany jak za NAT-em i sam łączy się z pozostały
 alias jdb='sudo -u junkdb junk-db /var/lib/junk-db'
 jdb create sklep wawa,dom         # porty 15432 (zapis) i 15433 (odczyt z najbliższej kopii)
 jdb create -engine mariadb -port 13306 blog wawa,dom
+jdb create -engine mongodb czat wawa,dom
 jdb url sklep                     # gotowe adresy z hasłem
 jdb status
 jdb switch sklep dom              # planowane przełączenie
@@ -118,6 +119,12 @@ Kopia jest szyfrowana (AES-256-GCM), zanim opuści serwer. Odtwarzanie zawsze tw
 
 ## Znane ograniczenia
 
+- **MongoDB** ma kilka własnych zasad:
+  - Zostaw w adresie `directConnection=true` i `w=majority`. Bez pierwszego sterownik się nie połączy, a z `w=1` awaria może zabrać ostatnie zapisy.
+  - Wymaga Ubuntu 22.04 lub 24.04 albo Debiana 12 lub 13 (Debian tylko x86) i procesora z AVX, a na ARM v8.2. Gdzie indziej instalator ją pominie. `JDB_MONGO=0` pomija ją zawsze.
+  - Ma licencję SSPL: wolno jej używać w swoich i cudzych aplikacjach, ale nie sprzedawać jej samej jako usługi. Instalator pobiera ją prosto od producenta.
+  - Kopia bez danych pobiera całość, a powrót byłego głównego zwykle wymaga tylko wyrównania. MongoDB potrafi się przy tym zawiesić; junk-db uruchamia ją wtedy ponownie.
+  - API SQL i `junkdb.php` jej nie obsługują.
 - MariaDB: były główny po awarii pobiera całą bazę od nowa, co przy dużych bazach potrwa. Połączenia aplikacji nie mają roota.
 - Nie da się jeszcze założyć nowej sieci z samego klucza ratunkowego.
 
@@ -126,4 +133,4 @@ Kopia jest szyfrowana (AES-256-GCM), zanim opuści serwer. Odtwarzanie zawsze tw
 
 ## Testy
 
-`sudo dist/install.sh engine`, a potem `test/many.sh mariadb:Power postgres:Quorum` (scenariusze: Power, Freeze, Quorum; potrzebny `chaos.test` obok) uruchamia sieci po trzy serwery, wyrywa im wtyczki i sprawdza, czy nie zginął żaden potwierdzony zapis. `test/access.sh` sprawdza dostęp z zewnątrz, a `test/update.sh` aktualizacje (instaluje junk-db, więc tylko na jednorazowej maszynie).
+`sudo dist/install.sh engine`, a potem `test/many.sh mariadb:Power postgres:Quorum mongodb:Freeze` (scenariusze: Power, Freeze, Quorum; potrzebny `chaos.test` obok) uruchamia sieci po trzy serwery, wyrywa im wtyczki i sprawdza, czy nie zginął żaden potwierdzony zapis. `test/access.sh` sprawdza dostęp z zewnątrz, a `test/update.sh` aktualizacje (instaluje junk-db, więc tylko na jednorazowej maszynie).

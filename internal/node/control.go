@@ -221,8 +221,11 @@ func (n *Node) do(q Req) (string, error) {
 			return "", err
 		}
 		u := "postgresql://" + d.User() + ":" + s.App + "@127.0.0.1:%d/" + d.User() + "?sslmode=disable"
-		if d.Engine == "mariadb" {
+		switch d.Engine {
+		case "mariadb":
 			u = "mysql://" + d.User() + ":" + s.App + "@127.0.0.1:%d/" + d.User()
+		case "mongodb": // bez directConnection sterownik szukałby serwerów po wewnętrznych nazwach
+			u = "mongodb://" + d.User() + ":" + s.App + "@127.0.0.1:%d/" + d.User() + "?directConnection=true&w=majority"
 		}
 		return fmt.Sprintf(u+"\n"+u, d.Port+n.cfg.Shift, d.ReadPort+n.cfg.Shift), nil
 	case "switch":

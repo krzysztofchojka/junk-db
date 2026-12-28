@@ -10,9 +10,10 @@ trap 'stop ""; kill "${pids[@]}" 2>/dev/null; wait 2>/dev/null; rm -rf "$D"' EXI
 why() { tail -n 25 "$D"/*.log | grep -v raft:; }
 die() { echo "BŁĄD: $*"; why; [ -z "${CI:-}" ] || echo "::error::$* $(why | tail -c 3500 | sed ':a;N;$!ba;s/\n/%0A/g')"; exit 1; }
 ok() { echo "ok: $*"; }
+has() { [[ $2 == *"$3"* ]] || die "$1: $2"; ok "$1"; }
 bg() { local l=$1; shift; setsid "$@" >"$D/$l.log" 2>&1 </dev/null & pids+=($!); }
 try() { local n=$1; shift; for _ in $(seq "$n"); do "$@" >"$D/try" 2>&1 && return 0; sleep 1; done; cat "$D/try"; return 1; }
-E=(-pg-bin $R/pg18/usr/lib/postgresql/18/bin -pg-lib $R/pg18/usr/lib/$L -maria $R/maria)
+E=(-pg-bin $R/pg18/usr/lib/postgresql/18/bin -pg-lib $R/pg18/usr/lib/$L -maria $R/maria -mongo ${JDB_MONGO:-$R/mongo})
 "$B" "$D/a" init -name a -listen 127.0.0.1:$((P+1)) -addr http://127.0.0.1:$((P+1)) "${E[@]}"; bg a "$B" "$D/a" run
 for x in "b 2 data 100" "c 3 witness 0"; do set -- $x
   I=; for _ in $(seq 20); do I=$("$B" "$D/a" invite $3 2>/dev/null) && break; sleep 1; done
@@ -21,10 +22,12 @@ for x in "b 2 data 100" "c 3 witness 0"; do set -- $x
 done
 try 20 "$B" "$D/a" create -port $((P+500)) pga a,b || die create
 try 20 "$B" "$D/a" create -engine mariadb -port $((P+520)) maria a,b || die create
-full() { "$B" "$D/a" status -json | python3 -c 'import json,sys; d=json.load(sys.stdin)["state"]["dbs"]; sys.exit(not(len(d)==2 and all(x.get("sync") for x in d.values())))'; }
+try 20 "$B" "$D/a" create -engine mongodb -port $((P+540)) mon a,b || die create
+full() { "$B" "$D/a" status -json | python3 -c 'import json,sys; d=json.load(sys.stdin)["state"]["dbs"]; sys.exit(not(len(d)==3 and all(x.get("sync") for x in d.values())))'; }
 try 60 full || die "brak pełnych kopii"
-kp=$("$B" "$D/a" access pga test) && km=$("$B" "$D/a" access maria test) || die "klucze: $kp"
-JDB_KEY=$kp bg cp "$C" -port $((P+700)); JDB_KEY=$km bg cm "$C" -port $((P+800))
+kp=$("$B" "$D/a" access pga test) && km=$("$B" "$D/a" access maria test) && kg=$("$B" "$D/a" access mon test) || die "klucze: $kp"
+JDB_KEY=$kp bg cp "$C" -port $((P+700)); JDB_KEY=$km bg cm "$C" -port $((P+800)); JDB_KEY=$kg bg cg "$C" -port $((P+750))
+ug=$("$B" "$D/a" url mon | head -1); ut=${ug/:$((P+540))/:$((P+750))}; mon_() { "$S/mongoclient" "$@"; }
 up=$("$B" "$D/a" url pga | head -1 | sed "s/:$((P+500))/:$((P+700))/"); um=$("$B" "$D/a" url maria | head -1)
 psql_() { LD_LIBRARY_PATH=$R/pg18/usr/lib/$L $R/pg18/usr/lib/postgresql/18/bin/psql -qAtX "$up" -c "$1"; }
 my=$(python3 - "$um" <<'Y'
@@ -35,22 +38,26 @@ my_() { LD_LIBRARY_PATH=$R/maria/usr/lib/$L MYSQL_PWD=$mp $R/maria/usr/bin/maria
 try 20 psql_ 'create table t(id int primary key, s text); insert into t values (1, $$zażółć$$)' || die "tunel PostgreSQL"
 try 20 my_ 'create table t(id int auto_increment primary key, s text, b blob); insert into t(s) values ("a")' || die "tunel MariaDB"
 [ "$(psql_ 'select s from t')" = zażółć ] || die odczyt; ok "oba silniki przez tunel"
+try 20 mon_ "$ut" zażółć || die "tunel MongoDB"; has "MongoDB przez tunel, w transakcji" "$(mon_ "$ut")" zażółć
+has "MongoDB: odczyt z kopii" "$(mon_ "$("$B" "$D/b" url mon | tail -1)")" zażółć
+has "MongoDB: złe hasło" "$(mon_ "$(sed "s#//mon:[^@]*@#//mon:zle@#" <<<"$ut")")" "BŁĄD"
+has "MongoDB: bez hasła" "$(mon_ "$(sed "s#//mon:[^@]*@#//#" <<<"$ut")")" "BŁĄD"
 sec() { python3 -c 'import sys,json,base64; k=sys.argv[1][6:]; k=json.loads(base64.urlsafe_b64decode(k+"="*(-len(k)%4))); print(k["i"]+"."+k["s"])' "$1"; }
 sp=$(sec "$kp")
 api() { curl -s -m 30 -H "Authorization: Bearer $1" -d "$2" http://127.0.0.1:$((P+${3:-1}))/-/v1/sql; }
-has() { [[ $2 == *"$3"* ]] || die "$1: $2"; ok "$1"; }
 has "API: parametry i typy" "$(api $sp '{"queries":[{"sql":"select id, s, null::int, 1.5::float8, true from t where id=$1 and s=$2","params":[1,"zażółć"]}]}')" '"rows":[[1,"zażółć",null,1.5,true]]'
 has "API: transakcja z błędem" "$(api $sp '{"queries":[{"sql":"insert into t values(50)"},{"sql":"insert into t values(50)"}]}')" 'zapytanie 2'
 [ "$(psql_ 'select count(*) from t where id=50')" = 0 ] || die "transakcja nie została cofnięta"; ok "cofnięta w całości"
 has "API: SET odrzucony" "$(api $sp '{"queries":[{"sql":"/* x */ set role none"}]}')" 'tego polecenia nie ma'
 has "API: za duży wynik" "$(api $sp '{"queries":[{"sql":"select generate_series(1,20000)"}]}')" 'za duży'
 has "API: zły sekret" "$(api ${sp}0 '{"queries":[{"sql":"select 1"}]}')" 'Nieprawidłowy'
+has "API: MongoDB nie rozumie SQL" "$(api "$(sec "$kg")" '{"queries":[{"sql":"select 1"}]}')" 'tylko SQL'
 has "klucz prowadzi do swojej bazy" "$(api $sp '{"queries":[{"sql":"select version()"}]}')" 'PostgreSQL'
 [ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: s1.example.com' -H "Authorization: Bearer $sp" -d '{}' http://127.0.0.1:$((P+1))/-/v1/sql)" = 403 ] || die "klucz przyjęty bez HTTPS"; ok "bez HTTPS odrzucony"
 for u in root junkdb_repl mysql mariadb.sys "$(id -un)"; do [[ $(mu=$u mp= md= my_ 'select current_user()') == *"Access denied"* || $(mu=$u mp= md=mysql my_ 'select 1' 2>&1) == *ERROR* ]] || die "$u wchodzi przez tunel bez hasła"; done; ok "żadne konto MariaDB nie wchodzi tunelem bez hasła"
 # Publiczny port: tylko z TLS, tylko użytkownik aplikacji, tylko z dozwolonych adresów.
 j() { "$B" "$D/a" "$@"; }; ps=$(echo "$up" | sed 's,.*://[^:]*:\([^@]*\)@.*,\1,'); j ca > "$D/ca.pem"
-for x in "pga a 1" "pga b 2" "maria a 3" "maria b 4"; do set -- $x; try 10 j public $1 $2 $((P+900+$3)) 127.0.0.1 127.0.0.0/8 || die "public $x"; done
+for x in "pga a 1" "pga b 2" "maria a 3" "maria b 4" "mon a 5" "mon b 6"; do set -- $x; try 10 j public $1 $2 $((P+900+$3)) 127.0.0.1 127.0.0.0/8 || die "public $x"; done
 pub() { LD_LIBRARY_PATH=$R/pg18/usr/lib/$L PGCONNECT_TIMEOUT=25 $R/pg18/usr/lib/postgresql/18/bin/psql -qAtX "postgresql://${2:-pga}:${3:-$ps}@127.0.0.1:$((P+901)),127.0.0.1:$((P+902))/pga?${4:-sslmode=verify-full&sslrootcert=$D/ca.pem}" -c "$1" 2>&1; }
 mpub() { local p=$1 u=$2; shift 2; LD_LIBRARY_PATH=$R/maria/usr/lib/$L MYSQL_PWD=$mp $R/maria/usr/bin/mariadb --no-defaults -h127.0.0.1 -P$((P+900+p)) -u"$u" "$md" -N "$@" 2>&1; }
 ssl=(--ssl-ca="$D/ca.pem" --ssl-verify-server-cert)
@@ -58,6 +65,10 @@ try 15 pub 'select 1' || die "publiczny port PostgreSQL"; try 15 mpub 3 "$mu" "$
 try 15 mpub 4 "$mu" "${ssl[@]}" -e 'select 1' || die "publiczny port MariaDB na kopii"
 has "publiczny PostgreSQL z pełnym sprawdzeniem certyfikatu" "$(pub 'select s from t where id=1')" zażółć
 has "publiczna MariaDB z pełnym sprawdzeniem certyfikatu" "$(mpub 3 "$mu" "${ssl[@]}" -e "select concat('w',count(*)>0) from t")" w1
+gu() { echo "${ug/:$((P+540))/:$((P+900+$1))}&${2:-tls=true&tlsCAFile=$D/ca.pem}"; }
+try 15 mon_ "$(gu 5)" tls || die "publiczny port MongoDB"; has "publiczna MongoDB z pełnym sprawdzeniem certyfikatu" "$(mon_ "$(gu 6)")" tls
+has "MongoDB bez TLS odrzucona" "$(mon_ "$(gu 5 tls=false)")" 'BŁĄD'
+has "MongoDB: obcy certyfikat odrzucony" "$(mon_ "$(gu 5 tls=true)")" 'BŁĄD'
 has "PostgreSQL bez TLS odrzucony" "$(pub 'select 1' pga "$ps" sslmode=disable)" 'wymagane szyfrowanie'
 has "MariaDB bez TLS odrzucona" "$(mpub 3 "$mu" --skip-ssl -e 'select 1')" 'Wymagane szyfrowanie'
 has "złe hasło PostgreSQL" "$(pub 'select 1' pga zle)" 'password authentication failed'
@@ -85,6 +96,8 @@ KM=$km KP=$kp php "$D/t.php" "$S/junkdb.php" || die PHP; ok "klasa PHP"; else ec
 stop a; t=$(date +%s)
 try 60 psql_ 'insert into t values (2)' || die "PostgreSQL po awarii"; ok "PostgreSQL znów zapisuje po $(( $(date +%s)-t )) s"
 try 60 my_ 'insert into t(s) values ("b")' || die "MariaDB po awarii"; ok "MariaDB znów zapisuje po $(( $(date +%s)-t )) s"
+try 60 mon_ "$ut" po_awarii || die "MongoDB po awarii"; ok "MongoDB znów zapisuje po $(( $(date +%s)-t )) s"
+has "MongoDB: nic nie zginęło" "$(mon_ "$ut")" "zażółć tls po_awarii"
 [ "$(psql_ 'select count(*) from t where id in (1,2)')" = 2 ] || die "zginął zapis"
 [ -z "$php" ] || { KP=$kp php -r 'require $argv[1]; $p=new JunkDB(getenv("KP")); $p->exec("insert into t values (3)"); exit(count($p->query("select 1 from t where id in (1,2,3)"))===3?0:1);' "$S/junkdb.php" || die "PHP po awarii"; ok "PHP samo przeszło na drugi serwer"; }
 has "publiczny port po awarii (drugi host z listy)" "$(pub 'select 7')" 7

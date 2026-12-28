@@ -25,7 +25,9 @@ type Status struct {
 	Receiving bool   // kopia dostaje zmiany na bieżąco
 	Semi      bool   // MariaDB: kopia potwierdza zapisy, główny na nie czeka
 	Clients   int    // MariaDB: ile kopii potwierdza zapisy
-	Sync      string // PostgreSQL: na którą kopię czeka główny
+	Writable  bool   // MongoDB: przyjęła już rolę głównego
+	Loading   bool   // MongoDB: kopia pobiera całość
+	Sync      string // PostgreSQL i MongoDB: na którą kopię czeka główny
 	Replicas  []Replica
 }
 
@@ -42,7 +44,7 @@ type Engine interface {
 	Clone(ctx context.Context) error
 	Rewind(ctx context.Context) error
 	Status(ctx context.Context) (Status, error)
-	// SetSync: PostgreSQL dostaje nazwę kopii, MariaDB tylko „czekaj / nie czekaj”.
+	// SetSync: PostgreSQL i MongoDB dostają nazwę kopii, MariaDB tylko „czekaj / nie czekaj”.
 	SetSync(ctx context.Context, sync string) error
 	// Follow ustawia, czy ta kopia ma potwierdzać zapisy.
 	Follow(ctx context.Context, semi bool) error

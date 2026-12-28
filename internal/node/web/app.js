@@ -75,7 +75,7 @@ function modal(title, body, ok, go, bad) {
 const node = id => S.nodes.find(n => n.id === id);
 const nname = id => node(id)?.name || 'nieznany';
 const alive = n => S.quorum && n.age >= 0 && n.age < 10;
-const engines = {postgres: 'PostgreSQL', mariadb: 'MariaDB'};
+const engines = {postgres: 'PostgreSQL', mariadb: 'MariaDB', mongodb: 'MongoDB'};
 const data = () => S.nodes.filter(n => n.role === 'data');
 
 function health(d) {
@@ -132,6 +132,7 @@ async function connect(d) {
     modal('Połączenie z bazą ' + d.name, h('div', {},
       h('p', {}, 'Ten sam adres działa na każdym serwerze z junk-db, także na takim, który tej bazy nie trzyma. Po awarii aplikacja łączy się ponownie pod tym samym adresem.'),
       field('Zapis i odczyt', copy(main)),
+      d.engine === 'mongodb' && h('p', {}, 'Zostaw w adresie ', h('b', {}, 'directConnection=true'), ', bez tego sterownik nie połączy się z bazą, i ', h('b', {}, 'w=majority'), ', bo inaczej awaria może zabrać ostatnie zapisy.'),
       field('Tylko odczyt, z najbliższej kopii', copy(read), 'Szybszy, ale może być o ułamek sekundy w tyle. Nie czytaj stąd tego, co aplikacja przed chwilą zapisała.'),
       h('p.muted', {}, 'Adres zawiera hasło. Trzymaj go w ustawieniach aplikacji, a nie w kodzie.')));
   } catch (e) { toast(e.message, true); }
@@ -162,9 +163,13 @@ async function how(d) {
   try {
     const [url] = (await run({cmd: 'url', name: d.name})).split('\n'), ca = await run({cmd: 'ca'}), u = new URL(url.replace(/^\w+/, 'http'));
     const l = d.public.map(p => { const i = p.host.lastIndexOf(':'); return [p.host.slice(0, i), p.host.slice(i + 1)]; }), hosts = l.map(x => x[0]).join(','), ports = l.map(x => x[1]).join(','), base = u.pathname.slice(1), file = 'junk-db-ca.pem';
+    const cert = h('p', {}, 'Pobierz ', h('a', {href: 'data:application/x-pem-file,' + encodeURIComponent(ca + '\n'), download: file}, file), ' i połóż obok aplikacji. Dzięki niemu sterownik pozna, że rozmawia z Twoim serwerem, a nie z podstawionym.');
+    if (d.engine === 'mongodb') return modal('Połączenie z ' + d.name + ' z internetu', h('div', {}, cert,
+      l.map((x, i) => field(i ? 'Zapasowy adres' : 'Adres', copy(`mongodb://${u.username}:${u.password}@${x.join(':')}/${base}?directConnection=true&w=majority&tls=true&tlsCAFile=${file}`))),
+      l.length > 1 && h('p', {}, 'Sterownik nie przejdzie na zapasowy adres sam, więc aplikacja musi spróbować go po błędzie połączenia.')));
     const pg = d.engine === 'postgres', who = `'${u.username}', '${u.password}'`;
     modal('Połączenie z ' + d.name + ' z internetu', h('div', {},
-      h('p', {}, 'Pobierz ', h('a', {href: 'data:application/x-pem-file,' + encodeURIComponent(ca + '\n'), download: file}, file), ' i połóż obok aplikacji. Dzięki niemu sterownik pozna, że rozmawia z Twoim serwerem, a nie z podstawionym.'),
+      cert,
       field('PHP (PDO)', copy(pg ? `new PDO('pgsql:host=${hosts};port=${ports};dbname=${base};sslmode=verify-full;sslrootcert=' . __DIR__ . '/${file}', ${who});`
         : `new PDO('mysql:host=${l[0][0]};port=${l[0][1]};dbname=${base}', ${who}, [PDO::MYSQL_ATTR_SSL_CA => __DIR__ . '/${file}']);`)),
       pg ? field('Adres dla innych języków', copy(`postgresql://${u.username}:${u.password}@${l.map(x => x.join(':')).join(',')}/${base}?sslmode=verify-full&sslrootcert=${file}`), l.length > 1 ? 'Sterownik sam spróbuje następnego serwera, gdy pierwszy nie odpowie.' : null)
@@ -178,7 +183,7 @@ const newKey = d => modal('Nowy klucz do ' + d.name, h('div', {}, field('Dla jak
     h('div.note.warn', {}, 'Klucz zobaczysz tylko teraz. Kto go ma, ma pełny dostęp do tej bazy.'),
     h('details', {open: true}, h('summary', {}, 'Serwer z Linuksem'), h('p', {}, 'Uruchom raz. Powstanie usługa, która daje aplikacji zwykły lokalny port bazy.'), copy(`curl -fsSL ${relUrl}connect.sh | sudo JDB_KEY=${key} sh -s ${d.name.replace(/_/g, '-')}`), field('Adres dla aplikacji', copy(url))),
     h('details', {}, h('summary', {}, 'Mac lub Windows'), h('p', {}, 'Pobierz program dla ', h('a', {href: relUrl + 'junk-db-connect-darwin-arm64'}, 'Maca (M1 i nowsze)'), ', ', h('a', {href: relUrl + 'junk-db-connect-darwin-amd64'}, 'Maca Intel'), ' albo ', h('a', {href: relUrl + 'junk-db-connect-windows-amd64.exe'}, 'Windows'), '. Uruchom go z kluczem w zmiennej JDB_KEY i użyj adresu powyżej.')),
-    h('details', {}, h('summary', {}, 'Hosting PHP, bez własnych programów'), h('p', {}, 'Wgraj ', h('a', {href: relUrl + 'junkdb.php'}, 'junkdb.php'), ' i pytaj bazę przez HTTPS. Nie zastępuje PDO, więc gotowe aplikacje jak WordPress tak nie zadziałają.'),
+    d.engine !== 'mongodb' && h('details', {}, h('summary', {}, 'Hosting PHP, bez własnych programów'), h('p', {}, 'Wgraj ', h('a', {href: relUrl + 'junkdb.php'}, 'junkdb.php'), ' i pytaj bazę przez HTTPS. Nie zastępuje PDO, więc gotowe aplikacje jak WordPress tak nie zadziałają.'),
       copy(`require 'junkdb.php';\n$db = new JunkDB('${key}');\n$rows = $db->query('select * from posts where id = ${maria ? '?' : '$1'}', [5]);`)),
     h('details', {}, h('summary', {}, 'Sam klucz'), copy(key))));
 });
@@ -200,7 +205,7 @@ const firstTwo = () => data().filter(alive).slice(0, 2).map(n => n.id);
 function create() {
   modal('Nowa baza', h('div', {},
     field('Nazwa', inp('n', '', {required: true, pattern: '[a-z][a-z0-9_]{0,30}', placeholder: 'np. sklep'}), 'Małe litery, cyfry i _, na początku litera.'),
-    h('div.opts', {}, radio('e', 'postgres', true, 'PostgreSQL', 'Dobry wybór dla nowych aplikacji.'), radio('e', 'mariadb', false, 'MariaDB', 'Zgodna z MySQL: WordPress, Laravel i większość PHP.')),
+    h('div.opts', {}, radio('e', 'postgres', true, 'PostgreSQL', 'Dobry wybór dla nowych aplikacji.'), radio('e', 'mariadb', false, 'MariaDB', 'Zgodna z MySQL: WordPress, Laravel i większość PHP.'), radio('e', 'mongodb', false, 'MongoDB', 'Dokumenty zamiast tabel. Dobra dla Node.js i Mongoose.')),
     field('Na których serwerach', pickNodes(firstTwo()), 'Dwa wystarczą. Główny będzie ten, który wybierzesz niżej.'),
     field('Główny', h('select', {name: 'p'}, data().map(n => h('option', {value: n.id}, n.name))), 'Najlepiej tam, gdzie działa aplikacja: wtedy każde zapytanie jest szybkie.'),
     h('div.opts', {}, radio('s', '1', true, 'Bezpieczny', 'Zapis jest potwierdzony, gdy leży na dwóch serwerach. Każdy zapis czeka na drogę do kopii i z powrotem.'), radio('s', '', false, 'Szybki', 'Zapis nie czeka na kopię. Awaria serwera może zabrać ostatnie sekundy.')),

@@ -22,6 +22,7 @@ import (
 	"junkdb/internal/engine"
 	"junkdb/internal/maria"
 	"junkdb/internal/mesh"
+	"junkdb/internal/mongo"
 	"junkdb/internal/pg"
 	"junkdb/internal/state"
 )
@@ -100,14 +101,28 @@ func (n *Node) sync() {
 			log.Printf("%s: %v", name, err)
 			continue
 		}
-		if port := d.Port + n.cfg.Shift; d.Engine == "mariadb" {
+		switch d.Engine {
+		case "mariadb":
 			root := n.cfg.Maria
 			if root == "" {
 				root = "/opt/junk-db/maria"
 			}
 			r.pg = &maria.Maria{Root: root, Dir: dir, Base: d.User(), Node: n.mesh.ID, Port: feed, Sec: sec, Fetch: r.fetch}
-		} else {
-			r.pg = &pg.PG{Bin: n.cfg.PgBin, Lib: n.cfg.PgLib, Dir: dir, Base: d.User(), Node: n.mesh.ID, Port: port, Sec: sec}
+		case "mongodb":
+			r.pg = &mongo.Mongo{Root: n.mongoRoot(), Dir: dir, Base: d.User(), Node: n.mesh.ID, Sec: sec, Members: func() []string {
+				d, _ := r.db()
+				return d.Members
+			}, Dial: func(id string) (net.Conn, error) {
+				return n.mesh.Dial(id, mesh.Header{Kind: "mongo", Arg: name})
+			}}
+		case "postgres":
+			r.pg = &pg.PG{Bin: n.cfg.PgBin, Lib: n.cfg.PgLib, Dir: dir, Base: d.User(), Node: n.mesh.ID, Port: d.Port + n.cfg.Shift, Sec: sec}
+		default:
+			n.bad[name] = "ta wersja junk-db nie zna silnika " + d.Engine
+			for _, l := range r.lis {
+				l.Close()
+			}
+			continue
 		}
 		if err := r.listen(d); err != nil {
 			if n.bad[name] != err.Error() {
@@ -310,6 +325,9 @@ func (r *run) asPrimary(ctx context.Context, d state.DB) error {
 			return errors.New("brak danych na głównym serwerze; przełącz bazę na kopię albo odtwórz backup")
 		}
 		if err := r.initDB(ctx, d); err != nil {
+			if r.pg.HasData() && r.pg.Running() {
+				r.pg.Stop("immediate")
+			}
 			os.RemoveAll(filepath.Join(r.dir, "data"))
 			return err
 		}
@@ -354,8 +372,11 @@ func (r *run) asPrimary(ctx context.Context, d state.DB) error {
 		return r.move(d)
 	}
 	keep := r.keepSync
-	if d.Engine == "mariadb" {
+	switch d.Engine {
+	case "mariadb":
 		keep = r.keepSemi
+	case "mongodb":
+		keep = r.keepMongo
 	}
 	if err := keep(ctx, d, s); err != nil {
 		return err
@@ -449,6 +470,59 @@ func (r *run) keepSync(ctx context.Context, d state.DB, s engine.Status) error {
 		return r.pg.SetSync(ctx, best.Name)
 	}
 	return nil
+}
+
+// keepMongo: keepSync poprzedzone tym, czego inne silniki nie potrzebują. Po
+// starcie MongoDB zostaje głównym dopiero za zgodą kopii, na którą czeka.
+func (r *run) keepMongo(ctx context.Context, d state.DB, s engine.Status) error {
+	m := r.pg.(*mongo.Mongo)
+	if s.Writable {
+		if err := m.Tend(ctx, s.Sync); err != nil {
+			return err
+		}
+		return r.keepSync(ctx, d, s)
+	}
+	r.fence()
+	err := m.Lead(ctx)
+	if err == nil {
+		return errors.New("MongoDB właśnie przyjęła rolę głównego")
+	}
+	if d.Sync != "" {
+		if r.lost.IsZero() {
+			r.lost = time.Now()
+		}
+		if time.Since(r.lost) < 5*time.Second {
+			return err
+		}
+		log.Printf("%s: kopia %.8s nie odpowiada, pracuję bez niej", r.name, d.Sync)
+		r.lost = time.Time{}
+		d.Sync = ""
+		if err := r.put(d); err != nil {
+			return err
+		}
+	}
+	return errors.Join(m.SetSync(ctx, ""), errors.New("MongoDB zaczyna pracę bez kopii"))
+}
+
+// drainMongo odcina aplikacje i czeka, aż kopia odbierze ostatni zapis.
+func (r *run) drainMongo(m *mongo.Mongo, to string) error {
+	ctx := context.Background()
+	r.fence()
+	for end := time.Now().Add(15 * time.Second); time.Now().Before(end); time.Sleep(100 * time.Millisecond) {
+		s, err := m.Status(ctx)
+		if err != nil {
+			break
+		}
+		for _, x := range s.Replicas {
+			if x.Name == to && x.Streaming && x.Lag == 0 {
+				if err := m.Stop("fast"); err != nil {
+					return err
+				}
+				return m.Demote()
+			}
+		}
+	}
+	return errors.New("przełączenie odłożone: kopia nie nadąża")
 }
 
 // peer: co lider ostatnio wiedział o kopii; ok tylko dla świeżych wiadomości.
@@ -565,8 +639,13 @@ func (r *run) move(d state.DB) error {
 		return errors.Join(errors.New("przełączenie anulowane: ta kopia nie ma kompletu danych"), r.put(d))
 	}
 	r.open.Store(false)
-	if m, ok := r.pg.(*maria.Maria); ok {
+	switch m := r.pg.(type) {
+	case *maria.Maria:
 		if err := r.drain(m, d.Move); err != nil {
+			return err
+		}
+	case *mongo.Mongo:
+		if err := r.drainMongo(m, d.Move); err != nil {
 			return err
 		}
 	}
@@ -624,7 +703,7 @@ func (r *run) asReplica(ctx context.Context, d state.DB) error {
 	if err := r.pg.Follow(ctx, r.n.leased() && (d.Sync == r.n.mesh.ID || d.Cand == r.n.mesh.ID)); err != nil {
 		return err
 	}
-	if s.Receiving || !r.n.leased() {
+	if s.Receiving || s.Loading || !r.n.leased() {
 		r.idle = time.Time{}
 		return nil
 	}
@@ -776,6 +855,36 @@ func (n *Node) serveDB(from, name string, c net.Conn) {
 		return
 	}
 	r.local(c)
+}
+
+func (n *Node) mongoRoot() string {
+	if n.cfg.Mongo != "" {
+		return n.cfg.Mongo
+	}
+	return "/opt/junk-db/mongo"
+}
+
+// serveMongo łączy MongoDB z innego serwera z tutejszą. Hasło i tak sprawdza ona
+// sama, a kto jest głównym, zależy wyłącznie od wspólnego stanu.
+func (n *Node) serveMongo(from, name string, c net.Conn) {
+	n.mu.Lock()
+	r := n.runs[name]
+	n.mu.Unlock()
+	if r == nil || n.role(from) != "data" {
+		c.Close()
+		return
+	}
+	d, ok := r.db()
+	if !ok || d.Engine != "mongodb" || !slices.Contains(d.Members, from) {
+		c.Close()
+		return
+	}
+	b, err := net.Dial("unix", r.pg.Sock())
+	if err != nil {
+		c.Close()
+		return
+	}
+	mesh.Pipe(c, b)
 }
 
 // fetch prosi głównego o strumień z pełną kopią (MariaDB).

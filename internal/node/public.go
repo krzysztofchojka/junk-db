@@ -323,9 +323,12 @@ func (n *Node) gate(r *run, d state.DB, p state.Public) (*gate, error) {
 				defer func() { c.Close(); <-slots }()
 				end := context.AfterFunc(ctx, func() { c.Close() }) // zamknięty port zrywa też trwające
 				defer end()
-				if d.Engine == "mariadb" {
+				switch d.Engine {
+				case "mariadb":
 					r.gateMaria(c, conf, d.User())
-				} else {
+				case "mongodb":
+					r.gateMongo(c, conf)
+				default:
 					r.gatePg(c, conf, d.User())
 				}
 			}()
@@ -419,6 +422,20 @@ func (r *run) gatePg(c net.Conn, conf *tls.Config, user string) {
 	}
 	c.SetDeadline(time.Time{})
 	r.client(again{t, io.MultiReader(bytes.NewReader(b), t)}, false)
+}
+
+// --- MongoDB ---
+
+// TLS od pierwszego bajtu. Nazwy użytkownika nie sprawdzamy: jedyne konto poza
+// aplikacją ma losowe hasło, 192 bity, którego nie da się zgadnąć.
+func (r *run) gateMongo(c net.Conn, conf *tls.Config) {
+	t := tls.Server(c, conf)
+	ctx, stop := context.WithTimeout(context.Background(), greet)
+	err := t.HandshakeContext(ctx)
+	stop()
+	if err == nil {
+		r.client(t, false)
+	}
 }
 
 // --- MariaDB ---

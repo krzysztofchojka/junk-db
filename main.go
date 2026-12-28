@@ -30,7 +30,7 @@ const usage = `junk-db KATALOG POLECENIE
   run                                                   praca (usługa)
   invite data|witness                                   zaproszenie, ważne godzinę
   status
-  create [-engine mariadb] [-port P] [-fast] BAZA SERWER[,SERWER…]        pierwszy będzie główny
+  create [-engine mariadb|mongodb] [-port P] [-fast] BAZA SERWER[,SERWER…]        pierwszy będzie główny
   url    BAZA                                           adresy: główny i odczyt
   access BAZA NAZWA                                     klucz dla aplikacji spoza sieci (przez 443)
   access-off BAZA NAZWA                                 usuwa klucz i zrywa jego połączenia
@@ -94,6 +94,7 @@ func cmd(dir, name string, args []string) error {
 		fs.StringVar(&c.PgBin, "pg-bin", "", "katalog programów PostgreSQL")
 		fs.StringVar(&c.PgLib, "pg-lib", "", "katalog bibliotek PostgreSQL")
 		fs.StringVar(&c.Maria, "maria", "", "katalog MariaDB (domyślnie /opt/junk-db/maria)")
+		fs.StringVar(&c.Mongo, "mongo", "", "katalog MongoDB (domyślnie /opt/junk-db/mongo)")
 		fs.IntVar(&c.Shift, "port-shift", 0, "przesunięcie lokalnych portów baz")
 		fs.Parse(args)
 		if c.Name == "" {
@@ -170,7 +171,7 @@ func cmd(dir, name string, args []string) error {
 		}
 	case "create":
 		port := fs.Int("port", 0, "port główny; następny służy do odczytu; 0 = pierwszy wolny")
-		eng := fs.String("engine", "postgres", "postgres albo mariadb")
+		eng := fs.String("engine", "postgres", "postgres, mariadb albo mongodb")
 		fast := fs.Bool("fast", false, "nie czekaj na kopię: szybciej, awaria może zabrać ostatnie sekundy")
 		fs.Parse(args)
 		if fs.NArg() == 2 {

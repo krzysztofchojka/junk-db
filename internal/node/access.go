@@ -175,6 +175,10 @@ func (p *panel) sql(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	if d.Engine == "mongodb" {
+		fail(w, bad("To baza MongoDB, a to API rozumie tylko SQL. Połącz się programem junk-db-connect albo przez publiczny port."))
+		return
+	}
 	var in struct {
 		Queries []sqlQuery `json:"queries"`
 	}

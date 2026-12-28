@@ -56,6 +56,7 @@ type Config struct {
 	PgBin   string `json:"pg_bin,omitempty"`
 	PgLib   string `json:"pg_lib,omitempty"`
 	Maria   string `json:"maria,omitempty"` // katalog z usr/ MariaDB
+	Mongo   string `json:"mongo,omitempty"` // katalog z bin/ MongoDB
 	// Shift przesuwa lokalne porty baz, gdy na tym serwerze są zajęte.
 	Shift int         `json:"port_shift,omitempty"`
 	Peers []mesh.Peer `json:"peers"` // ostatnio znane, na czas startu
@@ -92,16 +93,18 @@ type DBStat struct {
 }
 
 type beat struct {
-	Ver string            `json:"ver,omitempty"`
-	Can bool              `json:"can,omitempty"` // da się aktualizować z panelu
-	DBs map[string]DBStat `json:"dbs"`
+	Ver   string            `json:"ver,omitempty"`
+	Can   bool              `json:"can,omitempty"`   // da się aktualizować z panelu
+	Mongo bool              `json:"mongo,omitempty"` // MongoDB jest nieobowiązkowa
+	DBs   map[string]DBStat `json:"dbs"`
 }
 
 type NodeStat struct {
-	Ver  string            `json:"ver,omitempty"`
-	Can  bool              `json:"can,omitempty"`
-	Seen time.Time         `json:"seen"`
-	DBs  map[string]DBStat `json:"dbs"`
+	Ver   string            `json:"ver,omitempty"`
+	Can   bool              `json:"can,omitempty"`
+	Mongo bool              `json:"mongo,omitempty"`
+	Seen  time.Time         `json:"seen"`
+	DBs   map[string]DBStat `json:"dbs"`
 }
 
 type reply struct {
@@ -344,6 +347,8 @@ func (n *Node) handle(from string, h mesh.Header, c net.Conn) {
 		json.NewEncoder(c).Encode(a)
 	case "clone":
 		n.serveClone(from, h.Arg, c)
+	case "mongo":
+		n.serveMongo(from, h.Arg, c)
 	case "db":
 		n.serveDB(from, h.Arg, c)
 	case "beat", "beat-view", "apply", "join":
@@ -450,7 +455,7 @@ func (n *Node) leader(from, kind string, d *json.Decoder) (r reply, err error) {
 	defer n.mu.Unlock()
 	// Zapis dzierżawy i odczyt stanu pod jedną blokadą: przełączenie robi to samo.
 	now := time.Now()
-	n.grant[from], n.seen[from] = now, NodeStat{b.Ver, b.Can, now, b.DBs}
+	n.grant[from], n.seen[from] = now, NodeStat{b.Ver, b.Can, b.Mongo, now, b.DBs}
 	s := n.fsm.Get()
 	s.Tokens, s.Users, s.Access = nil, nil, nil
 	r.State, r.Seen = &s, maps.Clone(n.seen)
@@ -459,7 +464,7 @@ func (n *Node) leader(from, kind string, d *json.Decoder) (r reply, err error) {
 
 // beat prosi lidera o dzierżawę i bierze od niego aktualny stan.
 func (n *Node) beat() {
-	b := beat{Ver: Version, Can: n.can, DBs: map[string]DBStat{}}
+	b := beat{Ver: Version, Can: n.can, Mongo: n.hasMongo(), DBs: map[string]DBStat{}}
 	n.mu.Lock()
 	for k, r := range n.runs {
 		s := r.stat()
@@ -482,6 +487,11 @@ func (n *Node) beat() {
 		}
 	}
 	n.sync()
+}
+
+func (n *Node) hasMongo() bool {
+	_, err := os.Stat(filepath.Join(n.mongoRoot(), "bin", "mongod"))
+	return err == nil
 }
 
 func (n *Node) remember(nodes map[string]mesh.Peer) {
@@ -644,11 +654,16 @@ func hexed(k int) string  { return hex.EncodeToString(random(k)) }
 var goodName = regexp.MustCompile(`^[a-z][a-z0-9_]{0,30}$`)
 
 func (n *Node) createDB(d state.DB, sec engine.Secret) error {
-	if !goodName.MatchString(d.Name) || slices.Contains([]string{"postgres", "junkdb_repl", "mysql", "root", "sys", "information_schema", "performance_schema"}, d.Name) {
+	if !goodName.MatchString(d.Name) || slices.Contains([]string{"postgres", "junkdb_repl", "mysql", "root", "sys", "information_schema", "performance_schema", "admin", "local", "config"}, d.Name) {
 		return errors.New("nazwa bazy: małe litery, cyfry i _, do 31 znaków, bez nazw zajętych przez silnik")
 	}
-	if d.Engine != "postgres" && d.Engine != "mariadb" {
-		return errors.New("silnik to postgres albo mariadb")
+	if !slices.Contains([]string{"postgres", "mariadb", "mongodb"}, d.Engine) {
+		return errors.New("silnik to postgres, mariadb albo mongodb")
+	}
+	if d.Engine == "mongodb" { // starsza wersja wzięłaby ją za PostgreSQL
+		if err := n.all("0.5.0"); err != nil {
+			return err
+		}
 	}
 	if n.cfg.Role != "data" {
 		return errors.New("świadek nie ma klucza haseł; utwórz bazę z serwera z danymi")
@@ -660,7 +675,7 @@ func (n *Node) createDB(d state.DB, sec engine.Secret) error {
 		return errors.New("taka baza już istnieje")
 	}
 	if d.Port == 0 { // pierwszy wolny za innymi bazami
-		d.Port = map[string]int{"postgres": 15432, "mariadb": 13306}[d.Engine]
+		d.Port = map[string]int{"postgres": 15432, "mariadb": 13306, "mongodb": 17017}[d.Engine]
 		for again := true; again; {
 			again = false
 			for _, x := range s.DBs {
@@ -690,12 +705,30 @@ func (n *Node) createDB(d state.DB, sec engine.Secret) error {
 			return fmt.Errorf("serwer %.8s nie trzyma danych", m)
 		}
 	}
+	if err := n.fits(d.Engine, d.Members); err != nil {
+		return err
+	}
 	var err error
 	if d.Secret, err = seal(n.cfg.DataKey, d.Name, sec); err != nil {
 		return err
 	}
 	d.Primary = d.Members[0]
 	return n.apply(state.Cmd{Op: "db", DB: &d})
+}
+
+// fits: czy wybrane serwery mają ten silnik.
+func (n *Node) fits(engine string, ids []string) error {
+	if engine != "mongodb" {
+		return nil
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, id := range ids {
+		if !n.others[id].Mongo {
+			return fmt.Errorf("na serwerze %s nie ma MongoDB: nie działa albo ma za stary procesor lub system", n.view.Nodes[id].Name)
+		}
+	}
+	return nil
 }
 
 // change zmienia ustawienia bazy na prośbę człowieka. Główny sam zapisuje w tym
@@ -732,6 +765,9 @@ func (n *Node) setMembers(name string, ids []string) error {
 	return n.change(name, func(d *state.DB) error {
 		if d.Move != "" {
 			return errors.New("trwa przełączanie, spróbuj za chwilę")
+		}
+		if err := n.fits(d.Engine, slices.DeleteFunc(slices.Clone(l), func(id string) bool { return slices.Contains(d.Members, id) })); err != nil {
+			return err
 		}
 		if !slices.Contains(l, d.Primary) {
 			return errors.New("na tym serwerze baza jest główna; najpierw przełącz ją na inny")

@@ -9,7 +9,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
-        engine: [postgres, mariadb]
+        engine: [postgres, mariadb, mongodb]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -35,7 +35,9 @@ jobs:
           sudo dist/install.sh init -name t -listen 127.0.0.1:7781
           j="sudo -u junkdb junk-db /var/lib/junk-db"
           for i in $(seq 30); do $j create proba t && break; sleep 1; done
-          for i in $(seq 30); do psql "$($j url proba | head -1)" -c 'select 1' && exit 0; sleep 1; done
+          for i in $(seq 30); do psql "$($j url proba | head -1)" -c 'select 1' && ok=1 && break; sleep 1; done
+          for i in $(seq 30); do $j create -engine mongodb mon t && break; sleep 1; done
+          for i in $(seq 30); do [ -n "$ok" ] && go run ./test/mongoclient "$($j url mon | head -1)" dziala && exit 0; sleep 1; done
           sudo journalctl -u junk-db --no-pager | tail -50; exit 1
   dostep:
     strategy:
@@ -49,7 +51,7 @@ jobs:
       - run: |
           make packages && sudo dist/install.sh engine; mkdir t
           command -v php || { sudo apt-get update -qq; sudo apt-get install -y -qq php-cli php-curl php-mysql; }
-          cp dist/junk-db-linux-* dist/packages/junk-db-connect-linux-* dist/packages/junkdb.php t/ && test/access.sh t
+          cp dist/junk-db-linux-* dist/packages/junk-db-connect-linux-* dist/packages/junkdb.php t/ && CGO_ENABLED=0 go build -o t/mongoclient ./test/mongoclient && test/access.sh t
   aktualizacja:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
