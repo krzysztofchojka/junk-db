@@ -1,0 +1,30 @@
+[Unit]
+Description=junk-db: instalacja podpisanej aktualizacji
+# Bez limitu startów: po jego przekroczeniu kolejne aktualizacje już by nie ruszyły.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/junk-db /var/lib/junk-db apply-update
+TimeoutStartSec=20min
+RuntimeDirectory=junk-db-update
+RuntimeDirectoryPreserve=yes
+# Działa jako root, więc dostaje tylko to, czego potrzebuje do podmiany programu.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateNetwork=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/usr/local/bin /etc/systemd/system
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_FOWNER CAP_CHOWN

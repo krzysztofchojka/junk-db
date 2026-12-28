@@ -29,6 +29,7 @@ import (
 	"junkdb/internal/engine"
 	"junkdb/internal/mesh"
 	"junkdb/internal/state"
+	"junkdb/internal/update"
 )
 
 // Główny obsługuje zapisy tylko z ważną dzierżawą, liczoną od chwili wysłania
@@ -90,11 +91,13 @@ type DBStat struct {
 
 type beat struct {
 	Ver string            `json:"ver,omitempty"`
+	Can bool              `json:"can,omitempty"` // da się aktualizować z panelu
 	DBs map[string]DBStat `json:"dbs"`
 }
 
 type NodeStat struct {
 	Ver  string            `json:"ver,omitempty"`
+	Can  bool              `json:"can,omitempty"`
 	Seen time.Time         `json:"seen"`
 	DBs  map[string]DBStat `json:"dbs"`
 }
@@ -124,6 +127,8 @@ type Node struct {
 	seen   map[string]NodeStat // tylko lider
 	grant  map[string]time.Time
 	leadAt time.Time // zero = nie jestem gotowym liderem
+	latest string    // najnowsze wydanie na GitHubie
+	can    bool
 }
 
 func New(cfg *Config) (*Node, error) {
@@ -222,6 +227,7 @@ func (n *Node) Run(ctx context.Context, bootstrap bool) error {
 	if err != nil {
 		return err
 	}
+	n.can = update.Can(n.cfg.Dir, Version)
 	mux := http.NewServeMux()
 	mux.Handle(mesh.Path, n.mesh)
 	n.panel(mux)
@@ -241,6 +247,7 @@ func (n *Node) Run(ctx context.Context, bootstrap bool) error {
 	go n.lead(ctx)
 	go n.nightly(ctx)
 	go n.tidy(ctx)
+	go n.upgrader(ctx)
 	log.Printf("junk-db: serwer %s (%.8s) działa", n.cfg.Name, n.mesh.ID)
 	for ctx.Err() == nil {
 		n.beat()
@@ -280,10 +287,15 @@ func (n *Node) call(kind string, in any) (reply, error) {
 }
 
 func exchange(c net.Conn, in any, d time.Duration) (r reply, err error) {
-	c.SetDeadline(time.Now().Add(d))
-	if err = json.NewEncoder(c).Encode(in); err == nil {
-		err = json.NewDecoder(io.LimitReader(c, 16<<20)).Decode(&r)
+	b, err := json.Marshal(in)
+	if err != nil {
+		return r, err
 	}
+	c.SetDeadline(time.Now().Add(d))
+	// Osobno, bo druga strona może odpowiedzieć, zanim odbierze ostatni bajt,
+	// a połączenie z samym sobą nie ma bufora.
+	go c.Write(append(b, '\n'))
+	err = json.NewDecoder(io.LimitReader(c, 16<<20)).Decode(&r)
 	if err == nil && r.Error != "" {
 		err = errors.New(r.Error)
 	}
@@ -410,16 +422,16 @@ func (n *Node) leader(from, kind string, d *json.Decoder) (r reply, err error) {
 	defer n.mu.Unlock()
 	// Zapis dzierżawy i odczyt stanu pod jedną blokadą: przełączenie robi to samo.
 	now := time.Now()
-	n.grant[from], n.seen[from] = now, NodeStat{b.Ver, now, b.DBs}
+	n.grant[from], n.seen[from] = now, NodeStat{b.Ver, b.Can, now, b.DBs}
 	s := n.fsm.Get()
-	s.Tokens, s.Users = nil, nil
+	s.Tokens, s.Users, s.Access = nil, nil, nil
 	r.State, r.Seen = &s, maps.Clone(n.seen)
 	return
 }
 
 // beat prosi lidera o dzierżawę i bierze od niego aktualny stan.
 func (n *Node) beat() {
-	b := beat{Ver: Version, DBs: map[string]DBStat{}}
+	b := beat{Ver: Version, Can: n.can, DBs: map[string]DBStat{}}
 	n.mu.Lock()
 	for k, r := range n.runs {
 		b.DBs[k] = r.stat()
@@ -517,6 +529,7 @@ func (n *Node) lead(ctx context.Context) {
 				}
 			}
 		}
+		n.upgradeStep(n.fsm.Get())
 	}
 }
 

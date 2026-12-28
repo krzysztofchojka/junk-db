@@ -138,7 +138,8 @@ func (m *Mesh) known(id string) bool {
 	return false
 }
 
-func muxConf() *yamux.Config {
+// MuxConf: ustawienia wielu połączeń w jednym tunelu.
+func MuxConf() *yamux.Config {
 	c := yamux.DefaultConfig()
 	c.KeepAliveInterval = 4 * time.Second
 	c.ConnectionWriteTimeout = 8 * time.Second
@@ -322,7 +323,7 @@ func (m *Mesh) Run(ctx context.Context) {
 func (m *Mesh) connect(ctx context.Context, addr, id string) (*yamux.Session, error) {
 	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
-	c, err := dialHTTP(ctx, addr)
+	c, err := DialHTTP(ctx, addr, Path, "")
 	if err != nil {
 		return nil, err
 	}
@@ -331,7 +332,7 @@ func (m *Mesh) connect(ctx context.Context, addr, id string) (*yamux.Session, er
 		c.Close()
 		return nil, err
 	}
-	return yamux.Client(t, muxConf())
+	return yamux.Client(t, MuxConf())
 }
 
 // DialNew łączy się przed dołączeniem do sieci: adres i klucz są w zaproszeniu.
@@ -354,7 +355,8 @@ type bufConn struct {
 
 func (b bufConn) Read(p []byte) (int, error) { return b.r.Read(p) }
 
-func dialHTTP(ctx context.Context, addr string) (net.Conn, error) {
+// DialHTTP zestawia tunel przez 443. auth trafia do nagłówka Authorization.
+func DialHTTP(ctx context.Context, addr, path, auth string) (net.Conn, error) {
 	u, err := url.Parse(addr)
 	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return nil, fmt.Errorf("zły adres serwera %q", addr)
@@ -380,7 +382,10 @@ func dialHTTP(ctx context.Context, addr string) (net.Conn, error) {
 	// po odpowiedzi 101 idą już zwykłe bajty TLS.
 	c.SetDeadline(time.Now().Add(10 * time.Second))
 	key := base64.StdEncoding.EncodeToString(NewSeed()[:16])
-	fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n\r\n", Path, u.Host, key)
+	if auth != "" {
+		auth = "Authorization: " + auth + "\r\n"
+	}
+	fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: %s\r\n%sConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n\r\n", path, u.Host, auth, key)
 	r := bufio.NewReader(c)
 	resp, err := http.ReadResponse(r, nil)
 	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
@@ -394,26 +399,35 @@ func dialHTTP(ctx context.Context, addr string) (net.Conn, error) {
 	return bufConn{c, r}, nil
 }
 
-// ServeHTTP przyjmuje tunel.
-func (m *Mesh) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+// Upgrade przejmuje połączenie HTTP na tunel; przy błędzie sam odpowiada.
+func Upgrade(w http.ResponseWriter, r *http.Request) net.Conn {
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-		http.Error(w, "tu łączą się tylko serwery junk-db", http.StatusUpgradeRequired)
-		return
+		http.Error(w, "tu łączą się tylko programy junk-db", http.StatusUpgradeRequired)
+		return nil
 	}
 	c, rw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		http.Error(w, "wymagane HTTP/1.1", http.StatusHTTPVersionNotSupported)
-		return
+		return nil
 	}
 	c.SetDeadline(time.Time{})
 	sum := sha1.Sum([]byte(r.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
 	fmt.Fprintf(c, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: %s\r\n\r\n", base64.StdEncoding.EncodeToString(sum[:]))
-	t, id, err := m.tlsServer(bufConn{c, rw.Reader})
+	return bufConn{c, rw.Reader}
+}
+
+// ServeHTTP przyjmuje tunel.
+func (m *Mesh) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	c := Upgrade(w, r)
+	if c == nil {
+		return
+	}
+	t, id, err := m.tlsServer(c)
 	if err != nil {
 		c.Close()
 		return
 	}
-	s, err := yamux.Server(t, muxConf())
+	s, err := yamux.Server(t, MuxConf())
 	if err != nil {
 		c.Close()
 		return

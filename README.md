@@ -2,7 +2,7 @@
 
 **Bazy danych, które przeżywają awarię serwera.** Aplikacja łączy się z `127.0.0.1`, a junk-db pilnuje kopii na innych serwerach i sam przełącza na nie, gdy główny padnie. Rodzeństwo [junk-cloud](https://github.com/krzysztofchojka/junk-cloud).
 
-> Wersja 0.1, wczesna. Działają PostgreSQL 18, MariaDB 11.8 i szyfrowane kopie zapasowe. Panel, aktualizacje z panelu i Cassandra są w planie. **Nie trzymaj tu jeszcze jedynej kopii danych.**
+> Wersja 0.3, wczesna. Działają PostgreSQL 18 i MariaDB 11.8. **Nie trzymaj tu jeszcze jedynej kopii danych.**
 
 ## Jak to działa
 
@@ -29,6 +29,37 @@ jdb site https://db.example.com
 CLOUDFLARE_API_TOKEN=… deploy/cloudflare/deploy.sh https://s1.db.example.com
 ```
 
+## Aktualizacje
+
+Panel → Serwery → Aktualizuj wszystkie, albo `jdb update`. Serwery aktualizują się po kolei, a bazy przechodzą w tym czasie na inne. Każdy serwer sam sprawdza podpis wydania i odrzuca starsze wersje. Gdy nowa nie wstanie w 4 minuty, wraca do poprzedniej, a reszta sieci zostaje nietknięta.
+
+Serwery w wersji 0.2 i starsze zaktualizuj raz ręcznie: `curl -fsSL $get | sudo sh -s update`. Dopiero to polecenie instaluje usługę aktualizacji.
+
+## Dostęp spoza sieci (443)
+
+Aplikacja na obcym serwerze łączy się przez `https://` z dowolnym serwerem junk-db. Nie trzeba otwierać portów baz ani dodawać maszyny do sieci. Klucz do jednej bazy tworzysz w panelu: Bazy → Dostęp z zewnątrz (albo `jdb access sklep nazwa`). Usunięcie klucza zrywa też trwające połączenia. Wystarczy, że serwer z danymi ma adres `https://`, a proxy przepuszcza WebSockets.
+
+**Linux z systemd** (powstaje usługa, aplikacja łączy się z `127.0.0.1` jak zwykle):
+
+```sh
+curl -fsSL https://github.com/krzysztofchojka/junk-db/releases/latest/download/connect.sh | sudo JDB_KEY=jdbc1.… sh -s sklep
+```
+
+**Mac, Windows, kontener:** `junk-db-connect` z [wydań](https://github.com/krzysztofchojka/junk-db/releases/latest), z kluczem w `JDB_KEY` albo `-file PLIK`. Port zmienia `-port`.
+
+**Hosting PHP bez własnych programów:** [junkdb.php](clients/php/junkdb.php) pyta bazę przez HTTPS i sam przechodzi na inny serwer. Nie zastępuje PDO, więc WordPress tak nie zadziała.
+
+**Dowolny język:**
+
+```sh
+curl https://s1.db.example.com/-/v1/sql -H "Authorization: Bearer ID.SEKRET" \
+  -d '{"queries":[{"sql":"select * from posts where id = $1","params":[5]}]}'
+```
+
+`ID` i `SEKRET` to pola `i` i `s` klucza (po `jdbc1.` jest JSON w base64url). Odpowiedź: `{"results":[{"columns":[…],"rows":[[…]],"affected":1,"insert_id":0}]}`. Kilka zapytań to jedna transakcja. Dane binarne idą jako `{"base64":"…"}`. Limity: 25 s, 10 000 wierszy, 8 MB. Nie używaj klucza w kodzie strony wykonywanym w przeglądarce: daje pełny dostęp do bazy.
+
+## Kosz
+
 Usunięta baza i odjęte kopie leżą jeszcze tydzień w `/var/lib/junk-db/kosz`.
 
 ## Instalacja (Ubuntu, Debian; amd64, arm64)
@@ -41,7 +72,7 @@ curl -fsSL $get | sudo sh -s init -name wawa -listen 0.0.0.0:7781 -addr http://1
 sudo -u junkdb junk-db /var/lib/junk-db user ania          # konto panelu
 ```
 
-Następne dodasz w panelu: Serwery → Dodaj serwer poda gotowe polecenie. Nową wersję instaluje `curl -fsSL $get | sudo sh -s update`, serwer po serwerze. Skrypt sprawdza podpis wydania. Ze źródeł: `make release`, potem `sudo dist/install.sh …` (potrzebne Go).
+Następne dodasz w panelu: Serwery → Dodaj serwer poda gotowe polecenie. Skrypt sprawdza podpis wydania. Ze źródeł: `make release`, potem `sudo dist/install.sh …` (potrzebne Go).
 
 Bez `-addr` serwer jest traktowany jak za NAT-em i sam łączy się z pozostałymi. Dla świadka dodaj `JDB_WITNESS=1` przed `sh`.
 
@@ -80,4 +111,4 @@ Kopia jest szyfrowana (AES-256-GCM), zanim opuści serwer. Odtwarzanie zawsze tw
 
 ## Testy
 
-`sudo dist/install.sh engine`, a potem `test/many.sh mariadb:Power postgres:Quorum` (scenariusze: Power, Freeze, Quorum; potrzebny `chaos.test` obok) uruchamia sieci po trzy serwery, wyrywa im wtyczki i sprawdza, czy nie zginął żaden potwierdzony zapis.
+`sudo dist/install.sh engine`, a potem `test/many.sh mariadb:Power postgres:Quorum` (scenariusze: Power, Freeze, Quorum; potrzebny `chaos.test` obok) uruchamia sieci po trzy serwery, wyrywa im wtyczki i sprawdza, czy nie zginął żaden potwierdzony zapis. `test/access.sh` sprawdza dostęp z zewnątrz, a `test/update.sh` aktualizacje (instaluje junk-db, więc tylko na jednorazowej maszynie).

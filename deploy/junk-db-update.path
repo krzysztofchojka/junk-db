@@ -1,0 +1,8 @@
+[Unit]
+Description=junk-db: czeka na sprawdzoną aktualizację z panelu
+
+[Path]
+PathChanged=/var/lib/junk-db/updates/apply
+
+[Install]
+WantedBy=multi-user.target

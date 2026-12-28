@@ -61,6 +61,26 @@ type State struct {
 	Tokens map[string]Token     `json:"tokens"`           // skrót sekretu → zaproszenie
 	Users  map[string]User      `json:"users,omitempty"`
 	Site   string               `json:"site,omitempty"` // wspólny adres panelu
+	Access map[string]Access    `json:"access,omitempty"`
+	Update *Update              `json:"update,omitempty"` // trwa albo stanęła na błędzie
+}
+
+// Access: klucz aplikacji łączącej się z jedną bazą spoza sieci.
+type Access struct {
+	ID      string    `json:"id"`
+	Name    string    `json:"name"`
+	DB      string    `json:"db"`
+	DBID    string    `json:"dbid,omitempty"`
+	Hash    string    `json:"hash"`
+	Created time.Time `json:"created"`
+}
+
+type Update struct {
+	ID      string    `json:"id"`
+	Version string    `json:"version"`
+	Node    string    `json:"node,omitempty"` // czyja kolej
+	Since   time.Time `json:"since"`
+	Error   string    `json:"error,omitempty"`
 }
 
 // User: konto panelu, zaszyfrowane przed świadkami.
@@ -84,7 +104,10 @@ type Cmd struct {
 	Raw   []byte     `json:"raw,omitempty"`
 	User  *User      `json:"user,omitempty"` // Rev musi być równe obecnemu
 	Text  string     `json:"text,omitempty"`
-	Now   time.Time  `json:"now,omitzero"`
+	// Access: puste Hash = usuń. Update: nil = koniec.
+	Access *Access   `json:"access,omitempty"`
+	Update *Update   `json:"update,omitempty"`
+	Now    time.Time `json:"now,omitzero"`
 }
 
 var ErrRev = errors.New("stan bazy zmienił się w międzyczasie")
@@ -97,13 +120,13 @@ type FSM struct {
 }
 
 func NewFSM() *FSM {
-	return &FSM{s: State{Nodes: map[string]mesh.Peer{}, DBs: map[string]DB{}, Tokens: map[string]Token{}, Users: map[string]User{}}}
+	return &FSM{s: State{Nodes: map[string]mesh.Peer{}, DBs: map[string]DB{}, Tokens: map[string]Token{}, Users: map[string]User{}, Access: map[string]Access{}}}
 }
 
 func (f *FSM) Get() State {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	s := State{Site: f.s.Site, Users: maps.Clone(f.s.Users), Backup: f.s.Backup, Nodes: maps.Clone(f.s.Nodes), DBs: maps.Clone(f.s.DBs), Tokens: maps.Clone(f.s.Tokens)}
+	s := State{Site: f.s.Site, Update: f.s.Update, Access: maps.Clone(f.s.Access), Users: maps.Clone(f.s.Users), Backup: f.s.Backup, Nodes: maps.Clone(f.s.Nodes), DBs: maps.Clone(f.s.DBs), Tokens: maps.Clone(f.s.Tokens)}
 	for k, d := range s.DBs {
 		d.Members = slices.Clone(d.Members)
 		s.DBs[k] = d
@@ -146,6 +169,7 @@ func (f *FSM) Apply(l *raft.Log) any {
 			return ErrRev
 		}
 		delete(f.s.DBs, c.DB.Name)
+		maps.DeleteFunc(f.s.Access, func(_ string, a Access) bool { return a.DB == c.DB.Name })
 	case "user":
 		if f.s.Users[c.User.Name].Rev != c.User.Rev {
 			return errors.New("konto zmieniło się w międzyczasie, spróbuj jeszcze raz")
@@ -159,6 +183,14 @@ func (f *FSM) Apply(l *raft.Log) any {
 		f.s.Users[u.Name] = u
 	case "site":
 		f.s.Site = c.Text
+	case "access":
+		if c.Access.Hash == "" {
+			delete(f.s.Access, c.Access.ID)
+		} else {
+			f.s.Access[c.Access.ID] = *c.Access
+		}
+	case "update":
+		f.s.Update = c.Update // zawsze nowy obiekt, więc można go oddawać bez kopiowania
 	default:
 		return errors.New("nieznana zmiana: " + c.Op)
 	}
@@ -188,6 +220,9 @@ func (f *FSM) Restore(r io.ReadCloser) error {
 	}
 	if n.s.Users == nil { // zapis sprzed kont
 		n.s.Users = map[string]User{}
+	}
+	if n.s.Access == nil {
+		n.s.Access = map[string]Access{}
 	}
 	f.mu.Lock()
 	f.s = n.s

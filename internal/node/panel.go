@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,7 @@ import (
 	"junkdb/internal/backup"
 	"junkdb/internal/guard"
 	"junkdb/internal/state"
+	"junkdb/internal/update"
 )
 
 // Panel to statyczna strona i to API. Strona może leżeć gdziekolwiek (u nas na
@@ -50,6 +52,7 @@ type panel struct {
 	mu   sync.Mutex
 	wait map[string]ceremony // challenge → rozpoczęta operacja passkeya
 	jobs map[string]*job
+	pool map[string]*sql.DB // baza → połączenia API SQL
 }
 
 type ceremony struct {
@@ -75,7 +78,7 @@ func csp(site string) string {
 }
 
 func (n *Node) panel(mux *http.ServeMux) {
-	p := &panel{n: n, guard: guard.New(), argon: make(chan struct{}, 1), wait: map[string]ceremony{}, jobs: map[string]*job{}}
+	p := &panel{n: n, guard: guard.New(), argon: make(chan struct{}, 1), wait: map[string]ceremony{}, jobs: map[string]*job{}, pool: map[string]*sql.DB{}}
 	mux.HandleFunc("GET /-/ping", func(w http.ResponseWriter, r *http.Request) { public(w, map[string]string{"node": n.mesh.ID}) })
 	mux.HandleFunc("GET /-/v1/nodes", func(w http.ResponseWriter, r *http.Request) { public(w, n.directory()) })
 	mux.HandleFunc("/-/", func(w http.ResponseWriter, r *http.Request) { http.NotFound(w, r) })
@@ -83,6 +86,8 @@ func (n *Node) panel(mux *http.ServeMux) {
 		return
 	}
 	mux.HandleFunc("/-/api/{path...}", p.serve)
+	mux.HandleFunc("GET /-/connect", p.tunnel)
+	mux.HandleFunc("POST /-/v1/sql", p.sql)
 	sub, _ := fs.Sub(webFiles, "web")
 	files := http.FileServerFS(sub)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -108,8 +113,8 @@ type dirNode struct {
 	URL  string `json:"url"`
 }
 
-// directory: serwery, z którymi przeglądarka może się połączyć ze strony panelu.
-func (n *Node) directory() any {
+// reachable: serwery, z którymi można połączyć się przez HTTPS pod domeną panelu.
+func (n *Node) reachable() []dirNode {
 	s := n.fsm.Get()
 	l := []dirNode{}
 	site, _ := url.Parse(s.Site)
@@ -120,7 +125,11 @@ func (n *Node) directory() any {
 		}
 	}
 	slices.SortFunc(l, func(a, b dirNode) int { return cmpStr(a.Name, b.Name) })
-	return map[string]any{"site": s.Site, "nodes": l}
+	return l
+}
+
+func (n *Node) directory() any {
+	return map[string]any{"site": n.fsm.Get().Site, "nodes": n.reachable()}
 }
 
 func under(host, rp string) bool { return host == rp || strings.HasSuffix(host, "."+rp) }
@@ -188,17 +197,7 @@ func (p *panel) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	out, err := p.route(w, r, ours)
 	if err != nil {
-		var e httpErr
-		var wt guard.Wait
-		code, m := 400, map[string]any{"error": err.Error()}
-		switch {
-		case errors.As(err, &wt):
-			code, m["wait"] = 429, wt.Seconds()
-		case errors.As(err, &e):
-			code = e.code
-		}
-		w.WriteHeader(code)
-		json.NewEncoder(w).Encode(m)
+		fail(w, err)
 		return
 	}
 	if out == nil {
@@ -316,6 +315,15 @@ func (p *panel) route(w http.ResponseWriter, r *http.Request, ours bool) (any, e
 		}
 		a.OnlyKey = in.On
 		return nil, p.n.saveUser(a)
+	case "access/add":
+		if err := p.confirm(a, in.Pass); err != nil {
+			return nil, err
+		}
+		log.Printf("panel: %s dodaje klucz dostępu do %s", a.Name, in.Name)
+		k, err := p.n.addAccess(in.Name, in.New)
+		return map[string]string{"key": k}, err
+	case "access/delete":
+		return nil, p.n.apply(state.Cmd{Op: "access", Access: &state.Access{ID: in.ID}})
 	case "users/add", "users/delete":
 		if err := p.confirm(a, in.Pass); err != nil {
 			return nil, err
@@ -656,7 +664,24 @@ func (p *panel) status(a account) any {
 			to = map[string]any{"url": t.URL, "keep": t.Keep, "junkcloud": len(t.Nodes) > 0}
 		}
 	}
-	return map[string]any{"me": map[string]any{"name": a.Name, "only_key": a.OnlyKey, "keys": keys}, "users": users,
+	acc := []state.Access{}
+	for _, x := range s.Access {
+		x.Hash = ""
+		acc = append(acc, x)
+	}
+	slices.SortFunc(acc, func(a, b state.Access) int { return a.Created.Compare(b.Created) })
+	n.mu.Lock()
+	latest := n.latest
+	n.mu.Unlock()
+	if !update.Newer(latest, Version) {
+		latest = ""
+		for _, x := range nodes { // ten serwer jest już nowy, ale inne nie
+			if update.Newer(Version, x.Ver) {
+				latest = Version
+			}
+		}
+	}
+	return map[string]any{"access": acc, "latest": latest, "update": s.Update, "me": map[string]any{"name": a.Name, "only_key": a.OnlyKey, "keys": keys}, "users": users,
 		"node": n.mesh.ID, "shift": n.cfg.Shift, "leader": lead, "quorum": leased, "site": s.Site, "nodes": nodes, "dbs": dbs, "backup": to}
 }
 
@@ -665,8 +690,8 @@ func (p *panel) status(a account) any {
 func (p *panel) do(a account, in panelReq) (any, error) {
 	q := in.Do
 	switch q.Cmd {
-	case "create", "restore", "members", "switch", "url", "backup", "backups", "invite":
-	case "backup-to", "drop", "rescue":
+	case "create", "restore", "members", "switch", "url", "backup", "backups", "invite", "update-check", "update-stop":
+	case "backup-to", "drop", "rescue", "update":
 		if err := p.confirm(a, in.Pass); err != nil {
 			return nil, err
 		}

@@ -17,6 +17,7 @@ import (
 	"junkdb/internal/backup"
 	"junkdb/internal/mesh"
 	"junkdb/internal/node"
+	"junkdb/internal/update"
 )
 
 var version = "dev"
@@ -30,9 +31,12 @@ const usage = `junk-db KATALOG POLECENIE
   status
   create [-engine mariadb] [-port P] [-fast] BAZA SERWER[,SERWER…]        pierwszy będzie główny
   url    BAZA                                           adresy: główny i odczyt
+  access BAZA NAZWA                                     klucz dla aplikacji spoza sieci (przez 443)
   switch BAZA SERWER                                    planowane przełączenie
   members BAZA SERWER[,SERWER…]                         które serwery trzymają kopię
   delete BAZA                                           usuwa bazę; dane leżą jeszcze tydzień w koszu
+
+  update                                                nowa wersja na wszystkich serwerach, po kolei
 
   user   NAZWA                                          konto panelu: nowe albo nowe hasło
   user-delete NAZWA
@@ -106,6 +110,18 @@ func cmd(dir, name string, args []string) error {
 			}
 		}
 		return c.Save(file)
+	case "apply-update": // tylko jednostka junk-db-update.service, jako root
+		return update.Apply(version)
+	case "update":
+		v, err := node.Ask(dir, node.Req{Cmd: "update-check"})
+		if err != nil {
+			return err
+		}
+		if _, err = node.Ask(dir, node.Req{Cmd: "update", Name: v}); err != nil {
+			return err
+		}
+		fmt.Println("Aktualizuję sieć do " + v + ", serwer po serwerze. Postęp pokaże status.")
+		return nil
 	case "run":
 		node.Version = version
 		c, err := node.Load(file)
@@ -188,6 +204,10 @@ func cmd(dir, name string, args []string) error {
 		if len(args) == 2 {
 			return ask(node.Req{Cmd: name, Name: args[0], Members: strings.Split(args[1], ",")})
 		}
+	case "access":
+		if len(args) == 2 {
+			return ask(node.Req{Cmd: name, Name: args[0], Node: args[1]})
+		}
 	case "switch":
 		if len(args) == 2 {
 			return ask(node.Req{Cmd: name, Name: args[0], Node: args[1]})
@@ -208,6 +228,13 @@ func show(t string) error {
 		return "brak"
 	}
 	fmt.Printf("Lider: %s\n\n", who(s.Leader))
+	if u := s.State.Update; u != nil {
+		if u.Error != "" {
+			fmt.Printf("Aktualizacja do %s stanęła: %s\n\n", u.Version, u.Error)
+		} else {
+			fmt.Printf("Aktualizacja do %s, teraz: %s\n\n", u.Version, who(u.Node))
+		}
+	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
 	fmt.Fprintln(w, "SERWER\tROLA\tOSTATNIO")
 	for id, p := range s.State.Nodes {

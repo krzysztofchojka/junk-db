@@ -70,7 +70,7 @@ bin=$here/junk-db-linux-$arch
 id junkdb >/dev/null 2>&1 || useradd --system --home-dir /var/lib/junk-db --shell /usr/sbin/nologin junkdb
 install -d -o junkdb -g junkdb -m 700 /var/lib/junk-db
 install -m 755 "$bin" /usr/local/bin/junk-db.new && mv /usr/local/bin/junk-db.new /usr/local/bin/junk-db
-install -m 644 "$here/junk-db.service" /etc/systemd/system/junk-db.service
+install -m 644 "$here/junk-db.service" "$here/junk-db-update.service" "$here/junk-db-update.path" /etc/systemd/system/
 if [ "$1" != update ]; then
   c=$1; shift
   set -- "$c" -pg-bin "$root/usr/lib/postgresql/$PG/bin" -pg-lib "$root/usr/lib/$(uname -m)-linux-gnu" "$@"
@@ -82,6 +82,6 @@ if [ -n "${JDB_MEM:-}${JDB_CPU:-}" ]; then
   { echo "[Service]"; [ -z "${JDB_MEM:-}" ] || printf 'MemoryMax=%s\nMemorySwapMax=0\n' "$JDB_MEM"; [ -z "${JDB_CPU:-}" ] || echo "CPUQuota=$JDB_CPU"; } > /etc/systemd/system/junk-db.service.d/limity.conf
 fi
 systemctl daemon-reload
-systemctl enable -q junk-db
-systemctl restart junk-db
+systemctl enable -q junk-db junk-db-update.path
+systemctl restart junk-db junk-db-update.path
 sleep 1; systemctl is-active junk-db

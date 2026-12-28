@@ -120,6 +120,7 @@ function dbCard(d) {
     h('div.acts', {},
       btn('Połącz aplikację', () => connect(d), '.pri'),
       btn('Przełącz na ' + (targets ? nname(d.sync) : 'kopię'), () => swap(d), '', {disabled: !targets || !!d.move, title: targets ? null : 'Potrzebna jest pełna kopia na innym serwerze'}),
+      btn('Dostęp z zewnątrz', () => outside(d)),
       btn('Serwery', () => members(d)),
       btn('Zrób backup', () => backupNow(d), '', {disabled: !S.backup, title: S.backup ? null : 'Najpierw ustaw miejsce w zakładce Backupy'}),
       btn('Usuń', () => drop(d), '.bad'))), st(k, t));
@@ -135,6 +136,25 @@ async function connect(d) {
       h('p.muted', {}, 'Adres zawiera hasło. Trzymaj go w ustawieniach aplikacji, a nie w kodzie.')));
   } catch (e) { toast(e.message, true); }
 }
+const relUrl = 'https://github.com/krzysztofchojka/junk-db/releases/latest/download/';
+function outside(d) {
+  const keys = S.access.filter(a => a.db === d.name);
+  const m = modal('Dostęp z zewnątrz: ' + d.name, h('div', {},
+    h('p', {}, 'Dla aplikacji na serwerze lub hostingu spoza tej sieci. Łączy się szyfrowanym połączeniem przez port 443, a po awarii przechodzi na inny serwer. Każdej aplikacji daj osobny klucz: usunięcie go od razu ją odłącza.'),
+    table(['Klucz', 'Utworzony', ''], keys.map(k => tr(k.name, when(k.created), h('div.act', {}, btn('Usuń', () => { m.close(); modal('Usunąć klucz ' + k.name + '?', h('p', {}, 'Aplikacja z tym kluczem straci dostęp do bazy w ciągu kilku sekund.'), 'Usuń klucz', () => api('access/delete', {id: k.id}), true); }, '.bad')))), 'Nie ma jeszcze żadnego klucza.'),
+    h('p', {style: 'margin-top:14px'}, btn('Nowy klucz', () => { m.close(); newKey(d); }, '.pri', {disabled: !S.quorum}))));
+}
+const newKey = d => modal('Nowy klucz do ' + d.name, h('div', {}, field('Dla jakiej aplikacji', inp('n', '', {required: true, maxlength: 40, placeholder: 'np. sklep na hostingu'})), passField()), 'Utwórz klucz', async f => {
+  const {key} = await api('access/add', {name: d.name, new: f.get('n'), pass: f.get('pass')});
+  const [url] = (await run({cmd: 'url', name: d.name})).split('\n'), maria = d.engine === 'mariadb';
+  modal('Klucz ' + f.get('n'), h('div', {},
+    h('div.note.warn', {}, 'Klucz zobaczysz tylko teraz. Kto go ma, ma pełny dostęp do tej bazy.'),
+    h('details', {open: true}, h('summary', {}, 'Serwer z Linuksem'), h('p', {}, 'Uruchom raz. Powstanie usługa, która daje aplikacji zwykły lokalny port bazy.'), copy(`curl -fsSL ${relUrl}connect.sh | sudo JDB_KEY=${key} sh -s ${d.name.replace(/_/g, '-')}`), field('Adres dla aplikacji', copy(url))),
+    h('details', {}, h('summary', {}, 'Mac lub Windows'), h('p', {}, 'Pobierz program dla ', h('a', {href: relUrl + 'junk-db-connect-darwin-arm64'}, 'Maca (M1 i nowsze)'), ', ', h('a', {href: relUrl + 'junk-db-connect-darwin-amd64'}, 'Maca Intel'), ' albo ', h('a', {href: relUrl + 'junk-db-connect-windows-amd64.exe'}, 'Windows'), '. Uruchom go z kluczem w zmiennej JDB_KEY i użyj adresu powyżej.')),
+    h('details', {}, h('summary', {}, 'Hosting PHP, bez własnych programów'), h('p', {}, 'Wgraj ', h('a', {href: relUrl + 'junkdb.php'}, 'junkdb.php'), ' i pytaj bazę przez HTTPS. Nie zastępuje PDO, więc gotowe aplikacje jak WordPress tak nie zadziałają.'),
+      copy(`require 'junkdb.php';\n$db = new JunkDB('${key}');\n$rows = $db->query('select * from posts where id = ${maria ? '?' : '$1'}', [5]);`)),
+    h('details', {}, h('summary', {}, 'Sam klucz'), copy(key))));
+});
 const swap = d => modal(`Przełączyć ${d.name} na ${nname(d.sync)}?`, h('p', {}, 'Zapisy staną na kilka sekund, a aplikacje połączą się ponownie. Żadne dane nie zginą.'), 'Przełącz', async () => { await run({cmd: 'switch', name: d.name, node: d.sync}); toast('Przełączam ' + d.name + '.'); });
 
 const pickNodes = (on, lock) => h('div.opts', {}, data().map(n => h('label.opt', {}, h('input', {type: 'checkbox', name: 'm', value: n.id, checked: on.includes(n.id), disabled: lock === n.id}), h('span', {}, h('b', {}, n.name), h('small', {}, lock === n.id ? 'tu baza jest teraz główna' : alive(n) ? 'działa' : 'nie odpowiada')))));
@@ -175,17 +195,27 @@ function viewDBs() {
 // --- serwery ---
 
 function viewNodes() {
-  const vers = new Set(S.nodes.map(n => n.ver).filter(Boolean));
   const need = Math.floor(S.nodes.length / 2) + 1;
-  return [h('div.top', {}, h('h1', {}, 'Serwery'), h('span.sp'), btn('Dodaj serwer', invite, '.pri', {disabled: !S.quorum})),
+  return [h('div.top', {}, h('h1', {}, 'Serwery'), h('span.sp'), btn('Sprawdź aktualizacje', checkUpdate), btn('Dodaj serwer', invite, '.pri', {disabled: !S.quorum})),
+    updateNote(),
     card('Sieć', table(['Serwer', 'Stan', 'Adres', 'Bazy', 'Wersja'], S.nodes.map(n => tr(
       h('span', {}, h('b', {}, n.name), ' ', n.role === 'witness' && h('span.tag', {}, 'świadek'), n.id === S.leader && h('span.tag', {}, 'prowadzi'), n.id === S.node && h('span.tag', {}, 'ten panel')),
       alive(n) ? st('ok', 'działa') : st('err', S.quorum ? 'nie odpowiada' : 'nieznany'),
       n.addr ? h('span.mono', {}, n.addr) : h('span.muted', {}, 'za NAT-em'),
       S.dbs.filter(d => d.members.includes(n.id)).map(d => d.name + (d.primary === n.id ? ' (główny)' : '')).join(', ') || h('span.muted', {}, 'brak'),
       n.ver ? h('span', {}, n.ver) : h('span.muted', {}, '?'))), 'Brak serwerów')),
-    vers.size > 1 && h('div.note.warn', {}, 'Serwery mają różne wersje junk-db. Zaktualizuj wszystkie.'),
     h('p.muted', {}, `Do pracy potrzeba ${need} z ${S.nodes.length} serwerów, sieć przeżyje więc utratę ${S.nodes.length - need}. ${S.nodes.length % 2 ? '' : 'Dodaj jeszcze jeden: parzysta liczba nie daje dodatkowego bezpieczeństwa.'}`)];
+}
+function updateNote() {
+  const u = S.update, old = S.nodes.filter(n => n.ver !== u?.version).length;
+  if (u?.error) return h('div.note.err', {}, h('p', {}, h('b', {}, `Aktualizacja do ${u.version} stanęła. `), u.error + '. Pozostałe serwery zostały przy swojej wersji.'), btn('Zamknij', async () => { try { await run({cmd: 'update-stop'}); refresh(true); } catch (e) { toast(e.message, true); } }));
+  if (u) return h('div.note', {'aria-live': 'polite'}, h('b', {}, `Aktualizuję do ${u.version}. `), u.node ? `Teraz: ${nname(u.node)}. ` : '', `Gotowe: ${S.nodes.length - old} z ${S.nodes.length}. Bazy przechodzą w tym czasie na inne serwery.`);
+  if (S.latest) return h('div.note', {}, h('p', {}, h('b', {}, `Jest wersja ${S.latest}. `), 'Serwery zaktualizują się po kolei, a bazy przejdą w tym czasie na inne.'), btn('Aktualizuj wszystkie', () => modal('Zaktualizować do ' + S.latest + '?', h('div', {}, h('p', {}, 'Każda baza przełączy się co najmniej raz, co przerwie jej zapisy na kilka sekund. Gdy nowa wersja nie wstanie, serwer sam wróci do poprzedniej, a aktualizacja się zatrzyma.'), passField()), 'Aktualizuj', async f => { await run({cmd: 'update', name: S.latest}, f.get('pass')); }), '.pri', {disabled: !S.quorum}));
+}
+async function checkUpdate(e) {
+  const b = e.currentTarget; b.disabled = true;
+  try { const v = await run({cmd: 'update-check'}); await refresh(true); if (!S.latest) toast(`Najnowsza wersja to ${v}, serwery już ją mają.`); } catch (x) { toast(x.message, true); }
+  b.disabled = false;
 }
 function invite() {
   modal('Dodaj serwer', h('div', {},

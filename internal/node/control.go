@@ -98,7 +98,7 @@ func (n *Node) do(q Req) (string, error) {
 	case "status":
 		_, id := n.raft.LeaderWithID()
 		s := Status{Leader: string(id), Leased: n.leased(), State: n.fsm.Get()}
-		s.State.Tokens, s.State.Users = nil, nil
+		s.State.Tokens, s.State.Users, s.State.Access = nil, nil, nil
 		if r, err := n.call("beat-view", struct{}{}); err == nil {
 			s.Seen = r.Seen
 		}
@@ -149,6 +149,14 @@ func (n *Node) do(q Req) (string, error) {
 		return "", n.dropUser(q.Name)
 	case "site":
 		return "", n.setSite(q.Name)
+	case "access":
+		return n.addAccess(q.Name, q.Node)
+	case "update-check":
+		return n.checkLatest(context.Background())
+	case "update":
+		return "", n.startUpgrade(q.Name)
+	case "update-stop":
+		return "", n.apply(state.Cmd{Op: "update"})
 	case "backup-to":
 		return n.setTarget(q.Target)
 	case "backup":
