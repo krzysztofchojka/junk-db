@@ -7,7 +7,7 @@ S=$(realpath "$1"); R=/opt/junk-db; A=$(dpkg --print-architecture); L=$(uname -m
 D=$(mktemp -d /tmp/jdbacc.XXXXXX); B=$S/junk-db-linux-$A; C=$S/junk-db-connect-linux-$A; pids=()
 stop() { pkill -KILL -f "$D/$1"; } # serwer razem z silnikami
 trap 'stop ""; kill "${pids[@]}" 2>/dev/null; wait 2>/dev/null; rm -rf "$D"' EXIT
-die() { echo "BŁĄD: $*"; tail -n 25 "$D"/*.log; exit 1; }
+die() { echo "${CI:+::error::}BŁĄD: $*"; tail -n 25 "$D"/*.log; exit 1; }
 ok() { echo "ok: $*"; }
 bg() { local l=$1; shift; setsid "$@" >"$D/$l.log" 2>&1 </dev/null & pids+=($!); }
 try() { local n=$1; shift; for _ in $(seq "$n"); do "$@" >"$D/try" 2>&1 && return 0; sleep 1; done; cat "$D/try"; return 1; }
@@ -44,9 +44,31 @@ has "API: transakcja z błędem" "$(api $sp '{"queries":[{"sql":"insert into t v
 has "API: SET odrzucony" "$(api $sp '{"queries":[{"sql":"/* x */ set role none"}]}')" 'tego polecenia nie ma'
 has "API: za duży wynik" "$(api $sp '{"queries":[{"sql":"select generate_series(1,20000)"}]}')" 'za duży'
 has "API: zły sekret" "$(api ${sp}0 '{"queries":[{"sql":"select 1"}]}')" 'Nieprawidłowy'
-has "klucz jednej bazy nie otwiera drugiej" "$(api $sp '{"queries":[{"sql":"select version()"}]}')" 'PostgreSQL'
+has "klucz prowadzi do swojej bazy" "$(api $sp '{"queries":[{"sql":"select version()"}]}')" 'PostgreSQL'
 [ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: s1.example.com' -H "Authorization: Bearer $sp" -d '{}' http://127.0.0.1:$((P+1))/-/v1/sql)" = 403 ] || die "klucz przyjęty bez HTTPS"; ok "bez HTTPS odrzucony"
-php=; if command -v php >/dev/null && php -m | grep -qx curl; then php=1
+for u in root junkdb_repl mysql mariadb.sys "$(id -un)"; do [[ $(mu=$u mp= md= my_ 'select current_user()') == *"Access denied"* || $(mu=$u mp= md=mysql my_ 'select 1' 2>&1) == *ERROR* ]] || die "$u wchodzi przez tunel bez hasła"; done; ok "żadne konto MariaDB nie wchodzi tunelem bez hasła"
+# Publiczny port: tylko z TLS, tylko użytkownik aplikacji, tylko z dozwolonych adresów.
+j() { "$B" "$D/a" "$@"; }; ps=$(echo "$up" | sed 's,.*://[^:]*:\([^@]*\)@.*,\1,'); j ca > "$D/ca.pem"
+for x in "pga a 1" "pga b 2" "maria a 3" "maria b 4"; do set -- $x; try 10 j public $1 $2 $((P+900+$3)) 127.0.0.1 127.0.0.0/8 || die "public $x"; done
+pub() { LD_LIBRARY_PATH=$R/pg18/usr/lib/$L PGCONNECT_TIMEOUT=25 $R/pg18/usr/lib/postgresql/18/bin/psql -qAtX "postgresql://${2:-pga}:${3:-$ps}@127.0.0.1:$((P+901)),127.0.0.1:$((P+902))/pga?${4:-sslmode=verify-full&sslrootcert=$D/ca.pem}" -c "$1" 2>&1; }
+mpub() { local p=$1 u=$2; shift 2; LD_LIBRARY_PATH=$R/maria/usr/lib/$L MYSQL_PWD=$mp $R/maria/usr/bin/mariadb --no-defaults -h127.0.0.1 -P$((P+900+p)) -u"$u" "$md" -N "$@" 2>&1; }
+ssl=(--ssl-ca="$D/ca.pem" --ssl-verify-server-cert)
+try 15 pub 'select 1' || die "publiczny port PostgreSQL"; try 15 mpub 3 "$mu" "${ssl[@]}" -e 'select 1' || die "publiczny port MariaDB"
+try 15 mpub 4 "$mu" "${ssl[@]}" -e 'select 1' || die "publiczny port MariaDB na kopii"
+has "publiczny PostgreSQL z pełnym sprawdzeniem certyfikatu" "$(pub 'select s from t where id=1')" zażółć
+has "publiczna MariaDB z pełnym sprawdzeniem certyfikatu" "$(mpub 3 "$mu" "${ssl[@]}" -e "select concat('w',count(*)>0) from t")" w1
+has "PostgreSQL bez TLS odrzucony" "$(pub 'select 1' pga "$ps" sslmode=disable)" 'wymagane szyfrowanie'
+has "MariaDB bez TLS odrzucona" "$(mpub 3 "$mu" --skip-ssl -e 'select 1')" 'Wymagane szyfrowanie'
+has "złe hasło PostgreSQL" "$(pub 'select 1' pga zle)" 'password authentication failed'
+has "superużytkownik PostgreSQL odrzucony" "$(pub 'select 1' postgres)" 'tylko użytkownik pga'
+has "root MariaDB odrzucony" "$(mpub 3 root "${ssl[@]}" -e 'select 1')" 'tylko uzytkownik'
+has "złe hasło MariaDB" "$(mp=zle; mpub 3 "$mu" "${ssl[@]}" -e 'select 1')" 'Access denied'
+j public pga b $((P+902)) 127.0.0.1 10.99.0.0/16,192.0.2.7; sleep 2
+[[ $(LD_LIBRARY_PATH=$R/pg18/usr/lib/$L $R/pg18/usr/lib/postgresql/18/bin/psql "postgresql://pga:$ps@127.0.0.1:$((P+902))/pga?sslmode=require" -c 'select 1' 2>&1) == *closed* ]] || die "wpuszczony obcy adres"; ok "obcy adres odrzucony"
+j public pga b $((P+902)) 127.0.0.1 127.0.0.0/8
+php=; if command -v php >/dev/null && [[ $(php -m) == *curl* ]]; then php=1
+if [[ $(php -m) == *pdo_mysql* ]]; then
+  MP=$mp MU=$mu MD=$md CA=$D/ca.pem PT=$((P+903)) php -d error_reporting='E_ALL&~E_DEPRECATED' -r '$p=new PDO("mysql:host=127.0.0.1;port=".getenv("PT").";dbname=".getenv("MD"),getenv("MU"),getenv("MP"),[PDO::MYSQL_ATTR_SSL_CA=>getenv("CA")]); $s=$p->prepare("select ?+1"); $s->execute([41]); exit($s->fetchColumn()==42?0:1);' || die "PDO MariaDB"; ok "PHP PDO przez publiczny port"; else echo "pominięte: brak pdo_mysql"; fi
 cat > "$D/t.php" <<'H'
 <?php require $argv[1]; $m = new JunkDB(getenv('KM')); $p = new JunkDB(getenv('KP'));
 function eq($a, $b, $w) { if ($a !== $b) { echo "BŁĄD: $w "; var_dump($a); exit(1); } }
@@ -64,6 +86,7 @@ try 60 psql_ 'insert into t values (2)' || die "PostgreSQL po awarii"; ok "Postg
 try 60 my_ 'insert into t(s) values ("b")' || die "MariaDB po awarii"; ok "MariaDB znów zapisuje po $(( $(date +%s)-t )) s"
 [ "$(psql_ 'select count(*) from t where id in (1,2)')" = 2 ] || die "zginął zapis"
 [ -z "$php" ] || { KP=$kp php -r 'require $argv[1]; $p=new JunkDB(getenv("KP")); $p->exec("insert into t values (3)"); exit(count($p->query("select 1 from t where id in (1,2,3)"))===3?0:1);' "$S/junkdb.php" || die "PHP po awarii"; ok "PHP samo przeszło na drugi serwer"; }
+has "publiczny port po awarii (drugi host z listy)" "$(pub 'select 7')" 7
 # Usunięcie bazy odbiera klucze, także trwającym połączeniom.
 echo pga | "$B" "$D/b" delete pga 2>/dev/null || die delete; sleep 5
 has "po usunięciu bazy klucz nie działa" "$(api $sp '{"queries":[{"sql":"select 1"}]}' 2)" 'Nieprawidłowy'

@@ -37,6 +37,9 @@ func (n *Node) addAccess(db, name string) (string, error) {
 	if name = strings.TrimSpace(name); name == "" || utf8.RuneCountInString(name) > 40 {
 		return "", errors.New("podaj nazwę klucza, do 40 znaków")
 	}
+	if err := n.all("0.3.0"); err != nil {
+		return "", err
+	}
 	k := access.Key{DB: d.Name, Engine: d.Engine, Port: d.Port, ID: hexed(6), Secret: hexed(24)}
 	for _, x := range n.fsm.Get().Nodes {
 		if x.Role != "data" || !access.Safe(x.Addr) {

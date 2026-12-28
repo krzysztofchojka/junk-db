@@ -2,7 +2,7 @@
 
 **Bazy danych, które przeżywają awarię serwera.** Aplikacja łączy się z `127.0.0.1`, a junk-db pilnuje kopii na innych serwerach i sam przełącza na nie, gdy główny padnie. Rodzeństwo [junk-cloud](https://github.com/krzysztofchojka/junk-cloud).
 
-> Wersja 0.3, wczesna. Działają PostgreSQL 18 i MariaDB 11.8. **Nie trzymaj tu jeszcze jedynej kopii danych.**
+> Wersja 0.4, wczesna. Działają PostgreSQL 18 i MariaDB 11.8. **Nie trzymaj tu jeszcze jedynej kopii danych.**
 
 ## Jak to działa
 
@@ -57,6 +57,21 @@ curl https://s1.db.example.com/-/v1/sql -H "Authorization: Bearer ID.SEKRET" \
 ```
 
 `ID` i `SEKRET` to pola `i` i `s` klucza (po `jdbc1.` jest JSON w base64url). Odpowiedź: `{"results":[{"columns":[…],"rows":[[…]],"affected":1,"insert_id":0}]}`. Kilka zapytań to jedna transakcja. Dane binarne idą jako `{"base64":"…"}`. Limity: 25 s, 10 000 wierszy, 8 MB. Nie używaj klucza w kodzie strony wykonywanym w przeglądarce: daje pełny dostęp do bazy.
+
+### Publiczny port (WordPress, zwykłe PDO)
+
+Gdy na hostingu nie uruchomisz programu, wystaw bazę na serwerze z publicznym IP albo przekierowanym portem: Bazy → Dostęp z zewnątrz → Wystaw na serwerze, albo:
+
+```sh
+jdb public sklep wawa 24432 s1.db.example.com:24432 203.0.113.7,198.51.100.0/24
+jdb ca > junk-db-ca.pem                    # certyfikat dla aplikacji, ten sam dla wszystkich serwerów
+```
+
+Port wymaga TLS 1.2 lub nowszego, wpuszcza tylko z podanych adresów i tylko użytkownika aplikacji. Otwórz go też w zaporze. Panel poda gotowe ustawienia dla PDO i WordPressa. Wystaw bazę na dwóch serwerach: sterowniki PostgreSQL same przejdą na drugi, a w MySQL aplikacja musi spróbować drugiego adresu. Port działa też na serwerze, który nie jest główny.
+
+## Wiele regionów
+
+Aplikacja w każdym regionie łączy się ze swoim `127.0.0.1` (serwer w sieci) albo z najszybszym serwerem (`junk-db-connect`). Port odczytu odpowiada z lokalnej kopii, więc szybko. Zapis zawsze idzie do jednego serwera głównego, a w trybie bezpiecznym czeka jeszcze na drugą kopię. Dlatego główny i pełną kopię trzymaj blisko siebie i blisko miejsca, gdzie zapisów jest najwięcej, a dalsze regiony niech mają kopie do odczytu.
 
 ## Kosz
 

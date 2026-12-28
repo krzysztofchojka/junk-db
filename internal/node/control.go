@@ -28,6 +28,8 @@ type Req struct {
 	Members []string      `json:"members,omitempty"`
 	Port    int           `json:"port,omitempty"`
 	Safe    bool          `json:"safe,omitempty"`
+	Host    string        `json:"host,omitempty"`
+	Allow   []string      `json:"allow,omitempty"`
 	From    string        `json:"from,omitempty"`
 	Target  backup.Target `json:"target,omitzero"`
 }
@@ -149,6 +151,12 @@ func (n *Node) do(q Req) (string, error) {
 		return "", n.dropUser(q.Name)
 	case "site":
 		return "", n.setSite(q.Name)
+	case "public":
+		return "", n.setPublic(q)
+	case "public-off":
+		return "", n.dropPublic(q)
+	case "ca":
+		return n.caPEM()
 	case "access":
 		return n.addAccess(q.Name, q.Node)
 	case "update-check":

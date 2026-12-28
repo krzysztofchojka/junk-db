@@ -86,6 +86,7 @@ type DBStat struct {
 	Recv    bool   `json:"recv,omitempty"` // kopia dostaje zmiany na bieżąco
 	Semi    bool   `json:"semi,omitempty"` // MariaDB: kopia potwierdza zapisy
 	Error   string `json:"error,omitempty"`
+	Public  string `json:"public,omitempty"` // dlaczego publiczny port nie działa
 	Backup  string `json:"backup,omitempty"` // dlaczego ostatnia kopia zapasowa się nie udała
 }
 
@@ -129,6 +130,7 @@ type Node struct {
 	leadAt time.Time // zero = nie jestem gotowym liderem
 	latest string    // najnowsze wydanie na GitHubie
 	can    bool
+	pubErr map[string]string // baza → dlaczego publiczny port nie działa
 }
 
 func New(cfg *Config) (*Node, error) {
@@ -136,7 +138,7 @@ func New(cfg *Config) (*Node, error) {
 	if err != nil {
 		return nil, err
 	}
-	n := &Node{cfg: cfg, mesh: m, fsm: state.NewFSM(), in: make(chan net.Conn), runs: map[string]*run{}, bad: map[string]string{},
+	n := &Node{cfg: cfg, mesh: m, fsm: state.NewFSM(), in: make(chan net.Conn), runs: map[string]*run{}, bad: map[string]string{}, pubErr: map[string]string{},
 		seen: map[string]NodeStat{}, grant: map[string]time.Time{}}
 	m.Peers, m.Handle = n.peers, n.handle
 	return n, nil
@@ -248,6 +250,7 @@ func (n *Node) Run(ctx context.Context, bootstrap bool) error {
 	go n.nightly(ctx)
 	go n.tidy(ctx)
 	go n.upgrader(ctx)
+	go n.gates(ctx)
 	log.Printf("junk-db: serwer %s (%.8s) działa", n.cfg.Name, n.mesh.ID)
 	for ctx.Err() == nil {
 		n.beat()
@@ -434,7 +437,9 @@ func (n *Node) beat() {
 	b := beat{Ver: Version, Can: n.can, DBs: map[string]DBStat{}}
 	n.mu.Lock()
 	for k, r := range n.runs {
-		b.DBs[k] = r.stat()
+		s := r.stat()
+		s.Public = n.pubErr[k]
+		b.DBs[k] = s
 	}
 	for k, e := range n.bad {
 		b.DBs[k] = DBStat{Error: e}

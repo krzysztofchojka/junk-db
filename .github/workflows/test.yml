@@ -48,7 +48,7 @@ jobs:
         with: {go-version-file: go.mod}
       - run: |
           make packages && sudo dist/install.sh engine; mkdir t
-          command -v php || { sudo apt-get update -qq; sudo apt-get install -y -qq php-cli php-curl; }
+          command -v php || { sudo apt-get update -qq; sudo apt-get install -y -qq php-cli php-curl php-mysql; }
           cp dist/junk-db-linux-* dist/packages/junk-db-connect-linux-* dist/packages/junkdb.php t/ && test/access.sh t
   aktualizacja:
     runs-on: ubuntu-24.04

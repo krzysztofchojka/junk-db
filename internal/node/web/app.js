@@ -139,10 +139,37 @@ async function connect(d) {
 const relUrl = 'https://github.com/krzysztofchojka/junk-db/releases/latest/download/';
 function outside(d) {
   const keys = S.access.filter(a => a.db === d.name);
+  const sub = (t, body, act) => { m.close(); modal(t, body, 'Usuń', act, true); };
   const m = modal('Dostęp z zewnątrz: ' + d.name, h('div', {},
-    h('p', {}, 'Dla aplikacji na serwerze lub hostingu spoza tej sieci. Łączy się szyfrowanym połączeniem przez port 443, a po awarii przechodzi na inny serwer. Każdej aplikacji daj osobny klucz: usunięcie go od razu ją odłącza.'),
-    table(['Klucz', 'Utworzony', ''], keys.map(k => tr(k.name, when(k.created), h('div.act', {}, btn('Usuń', () => { m.close(); modal('Usunąć klucz ' + k.name + '?', h('p', {}, 'Aplikacja z tym kluczem straci dostęp do bazy w ciągu kilku sekund.'), 'Usuń klucz', () => api('access/delete', {id: k.id}), true); }, '.bad')))), 'Nie ma jeszcze żadnego klucza.'),
-    h('p', {style: 'margin-top:14px'}, btn('Nowy klucz', () => { m.close(); newKey(d); }, '.pri', {disabled: !S.quorum}))));
+    h('h3', {}, 'Klucz, przez port 443'),
+    h('p', {}, 'Zalecany. Niczego nie otwiera w sieci i sam przechodzi na działający serwer. Potrzebuje małego programu obok aplikacji albo naszej klasy PHP.'),
+    table(['Klucz', 'Utworzony', ''], keys.map(k => tr(k.name, when(k.created), h('div.act', {}, btn('Usuń', () => sub('Usunąć klucz ' + k.name + '?', h('p', {}, 'Aplikacja z tym kluczem straci dostęp do bazy w ciągu kilku sekund.'), () => api('access/delete', {id: k.id})), '.bad')))), 'Nie ma jeszcze żadnego klucza.'),
+    h('p', {style: 'margin:14px 0 22px'}, btn('Nowy klucz', () => { m.close(); newKey(d); }, '.pri', {disabled: !S.quorum})),
+    h('h3', {}, 'Publiczny port'),
+    h('p', {}, 'Dla WordPressa i zwykłego PDO na hostingu, gdzie nie uruchomisz programu. Serwer musi mieć publiczny adres IP albo przekierowany port. Połączenie bez TLS jest odrzucane.'),
+    table(['Serwer', 'Adres', 'Wpuszcza', ''], (d.public || []).map(p => tr(nname(p.node), h('span', {}, h('span.mono', {}, p.host), d.stats[p.node]?.public && h('div', {style: 'color:var(--danger)'}, d.stats[p.node].public)), p.allow.join(', '),
+      h('div.act', {}, btn('Usuń', () => sub('Zamknąć ' + p.host + '?', h('p', {}, 'Aplikacje połączone tym adresem od razu stracą dostęp.'), () => run({cmd: 'public-off', name: d.name, node: p.node})), '.bad')))), 'Baza nie jest wystawiona.'),
+    h('p.row', {style: 'margin-top:14px'}, btn('Wystaw na serwerze', () => { m.close(); publish(d); }, '', {disabled: !S.quorum}), d.public?.length > 0 && btn('Jak się połączyć', () => { m.close(); how(d); }))));
+}
+const publish = d => modal('Wystaw ' + d.name + ' w internecie', h('div', {},
+  field('Serwer', h('select', {name: 's'}, data().map(n => h('option', {value: n.id}, n.name))), 'Najlepiej dwa serwery, dodane po kolei: gdy jeden padnie, zostaje drugi adres.'),
+  field('Port na serwerze', inp('port', '', {type: 'number', min: 1024, max: 65535, required: true, placeholder: 'np. 24306'}), 'Otwórz go w zaporze serwera lub u dostawcy.'),
+  field('Adres widoczny z internetu', inp('h', '', {placeholder: 'adres serwera i ten sam port'}), 'Wypełnij, gdy port jest przekierowany, np. serwer.mikrus.xyz:20647. Domena nie może iść przez pośrednika Cloudflare.'),
+  field('Skąd wolno się łączyć', inp('a', '', {required: true, placeholder: 'np. 203.0.113.7, 198.51.100.0/24'}), 'Adres IP hostingu. 0.0.0.0/0 wpuszcza wszystkich: wtedy chroni tylko hasło.'), passField()), 'Wystaw', async f => {
+  await run({cmd: 'public', name: d.name, node: f.get('s'), port: +f.get('port'), host: f.get('h').trim(), allow: f.get('a').split(/[\s,]+/).filter(Boolean)}, f.get('pass')); toast('Port otwarty.');
+});
+async function how(d) {
+  try {
+    const [url] = (await run({cmd: 'url', name: d.name})).split('\n'), ca = await run({cmd: 'ca'}), u = new URL(url.replace(/^\w+/, 'http'));
+    const l = d.public.map(p => { const i = p.host.lastIndexOf(':'); return [p.host.slice(0, i), p.host.slice(i + 1)]; }), hosts = l.map(x => x[0]).join(','), ports = l.map(x => x[1]).join(','), base = u.pathname.slice(1), file = 'junk-db-ca.pem';
+    const pg = d.engine === 'postgres', who = `'${u.username}', '${u.password}'`;
+    modal('Połączenie z ' + d.name + ' z internetu', h('div', {},
+      h('p', {}, 'Pobierz ', h('a', {href: 'data:application/x-pem-file,' + encodeURIComponent(ca + '\n'), download: file}, file), ' i połóż obok aplikacji. Dzięki niemu sterownik pozna, że rozmawia z Twoim serwerem, a nie z podstawionym.'),
+      field('PHP (PDO)', copy(pg ? `new PDO('pgsql:host=${hosts};port=${ports};dbname=${base};sslmode=verify-full;sslrootcert=' . __DIR__ . '/${file}', ${who});`
+        : `new PDO('mysql:host=${l[0][0]};port=${l[0][1]};dbname=${base}', ${who}, [PDO::MYSQL_ATTR_SSL_CA => __DIR__ . '/${file}']);`)),
+      pg ? field('Adres dla innych języków', copy(`postgresql://${u.username}:${u.password}@${l.map(x => x.join(':')).join(',')}/${base}?sslmode=verify-full&sslrootcert=${file}`), l.length > 1 ? 'Sterownik sam spróbuje następnego serwera, gdy pierwszy nie odpowie.' : null)
+        : [field('WordPress, wp-config.php', copy(`define('DB_NAME', '${base}');\ndefine('DB_USER', '${u.username}');\ndefine('DB_PASSWORD', '${u.password}');\ndefine('DB_HOST', '${l[0].join(':')}');\ndefine('MYSQL_CLIENT_FLAGS', MYSQLI_CLIENT_SSL);`), 'WordPress szyfruje połączenie, ale nie sprawdza certyfikatu.'), l.length > 1 && h('p', {}, 'Zapasowy adres: ', h('b', {}, l.slice(1).map(x => x.join(':')).join(', ')), '. Sterowniki MySQL nie przełączają się same, więc aplikacja musi spróbować go po błędzie połączenia.')]));
+  } catch (e) { toast(e.message, true); }
 }
 const newKey = d => modal('Nowy klucz do ' + d.name, h('div', {}, field('Dla jakiej aplikacji', inp('n', '', {required: true, maxlength: 40, placeholder: 'np. sklep na hostingu'})), passField()), 'Utwórz klucz', async f => {
   const {key} = await api('access/add', {name: d.name, new: f.get('n'), pass: f.get('pass')});

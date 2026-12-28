@@ -28,15 +28,24 @@ type DB struct {
 	Primary  string   `json:"primary"`
 	// Sync to kopia, która ma każdy potwierdzony zapis. Tylko ona może przejąć
 	// bazę w trybie bezpiecznym. Pusta = główny pracuje sam.
-	Sync   string `json:"sync,omitempty"`
-	Cand   string `json:"cand,omitempty"` // MariaDB: kopia, która dopiero ma zostać pełną
-	Safe   bool   `json:"safe"`
-	Base   string `json:"base,omitempty"` // nazwa bazy i użytkownika, gdy inna niż Name (po odtworzeniu)
-	From   string `json:"from,omitempty"` // backup, z którego baza ma powstać
-	Move   string `json:"move,omitempty"` // trwa planowane przełączenie
-	Ready  bool   `json:"ready"`          // baza została kiedyś utworzona
-	Secret []byte `json:"secret"`         // hasła, zaszyfrowane przed świadkami
-	Rev    uint64 `json:"rev"`
+	Sync   string   `json:"sync,omitempty"`
+	Cand   string   `json:"cand,omitempty"` // MariaDB: kopia, która dopiero ma zostać pełną
+	Safe   bool     `json:"safe"`
+	Base   string   `json:"base,omitempty"` // nazwa bazy i użytkownika, gdy inna niż Name (po odtworzeniu)
+	From   string   `json:"from,omitempty"` // backup, z którego baza ma powstać
+	Move   string   `json:"move,omitempty"` // trwa planowane przełączenie
+	Ready  bool     `json:"ready"`          // baza została kiedyś utworzona
+	Secret []byte   `json:"secret"`         // hasła, zaszyfrowane przed świadkami
+	Rev    uint64   `json:"rev"`
+	Public []Public `json:"public,omitempty"` // serwery, które wystawiają bazę w internecie
+}
+
+// Public: port bazy widoczny z zewnątrz na jednym serwerze.
+type Public struct {
+	Node  string   `json:"node"`
+	Port  int      `json:"port"`
+	Host  string   `json:"host"` // adres z portem widziany z internetu
+	Allow []string `json:"allow"`
 }
 
 // Folder na dane: nowa baza nigdy nie trafi na dane usuniętej.
@@ -128,7 +137,7 @@ func (f *FSM) Get() State {
 	defer f.mu.RUnlock()
 	s := State{Site: f.s.Site, Update: f.s.Update, Access: maps.Clone(f.s.Access), Users: maps.Clone(f.s.Users), Backup: f.s.Backup, Nodes: maps.Clone(f.s.Nodes), DBs: maps.Clone(f.s.DBs), Tokens: maps.Clone(f.s.Tokens)}
 	for k, d := range s.DBs {
-		d.Members = slices.Clone(d.Members)
+		d.Members, d.Public = slices.Clone(d.Members), slices.Clone(d.Public)
 		s.DBs[k] = d
 	}
 	return s
