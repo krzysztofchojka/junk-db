@@ -355,6 +355,9 @@ func (n *Node) leader(from, kind string, d *json.Decoder) (r reply, err error) {
 		return
 	}
 	if kind == "beat-view" {
+		if err = d.Decode(&struct{}{}); err != nil {
+			return
+		}
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		r.Seen = maps.Clone(n.seen)
