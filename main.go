@@ -105,6 +105,18 @@ func cmd(dir, name string, args []string) error {
 			return err
 		}
 		if name == "join" {
+			// Po nieudanej próbie ten sam klucz, żeby w sieci nie został martwy serwer.
+			seed := filepath.Join(dir, "seed")
+			if b, err := os.ReadFile(seed); err == nil && len(b) == len(c.Seed) {
+				c.Seed = b
+			} else if err := os.WriteFile(seed, c.Seed, 0o600); err != nil {
+				return err
+			}
+			defer func() {
+				if _, err := os.Stat(file); err == nil {
+					os.Remove(seed)
+				}
+			}()
 			if err := node.Join(context.Background(), c, fs.Arg(0)); err != nil {
 				return err
 			}

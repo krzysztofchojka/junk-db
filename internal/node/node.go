@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -358,6 +359,27 @@ func (n *Node) handle(from string, h mesh.Header, c net.Conn) {
 	}
 }
 
+// steady: czy działa większość obecnych serwerów. Bez niej dołączanie utknęłoby
+// w połowie, np. gdy poprzedni nowy serwer jeszcze nie wstał.
+func (n *Node) steady(id string) error {
+	nodes := n.fsm.Get().Nodes
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	up, off := 0, []string{}
+	for k, p := range nodes {
+		if x, ok := n.seen[k]; ok && time.Since(x.Seen) < 3*time.Second {
+			up++
+		} else if k != id {
+			off = append(off, p.Name)
+		}
+	}
+	if up <= len(nodes)/2 {
+		slices.Sort(off)
+		return fmt.Errorf("najpierw musi działać: %s; spróbuj za chwilę, to zaproszenie jest nadal ważne", strings.Join(off, ", "))
+	}
+	return nil
+}
+
 type joinReq struct {
 	Secret string    `json:"secret"`
 	Node   mesh.Peer `json:"node"`
@@ -379,6 +401,9 @@ func (n *Node) leader(from, kind string, d *json.Decoder) (r reply, err error) {
 			}
 			r, err = n.call("join", q)
 		} else {
+			if err = n.steady(q.Node.ID); err != nil {
+				return
+			}
 			if err = n.commit(state.Cmd{Op: "join", Hash: state.Hash(q.Secret), Node: &q.Node, Now: time.Now()}); err != nil {
 				return
 			}

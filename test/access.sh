@@ -16,7 +16,7 @@ E=(-pg-bin $R/pg18/usr/lib/postgresql/18/bin -pg-lib $R/pg18/usr/lib/$L -maria $
 "$B" "$D/a" init -name a -listen 127.0.0.1:$((P+1)) -addr http://127.0.0.1:$((P+1)) "${E[@]}"; bg a "$B" "$D/a" run
 for x in "b 2 data 100" "c 3 witness 0"; do set -- $x
   I=; for _ in $(seq 20); do I=$("$B" "$D/a" invite $3 2>/dev/null) && break; sleep 1; done
-  "$B" "$D/$1" join -name $1 -listen 127.0.0.1:$((P+$2)) -addr http://127.0.0.1:$((P+$2)) "${E[@]}" -port-shift $4 "$I" || die "join $1"
+  try 20 "$B" "$D/$1" join -name $1 -listen 127.0.0.1:$((P+$2)) -addr http://127.0.0.1:$((P+$2)) "${E[@]}" -port-shift $4 "$I" || die "join $1"
   bg $1 "$B" "$D/$1" run
 done
 try 20 "$B" "$D/a" create -port $((P+500)) pga a,b || die create
