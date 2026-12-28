@@ -33,14 +33,17 @@ Usunięta baza i odjęte kopie leżą jeszcze tydzień w `/var/lib/junk-db/kosz`
 
 ## Instalacja (Ubuntu, Debian; amd64, arm64)
 
+Pierwszy serwer:
+
 ```sh
-make release                      # potrzebne Go; wynik w dist/
-sudo dist/install.sh init -name wawa -listen 0.0.0.0:7781 -addr http://1.2.3.4:7781
-sudo -u junkdb junk-db /var/lib/junk-db invite data        # albo witness
-sudo dist/install.sh join -name dom -listen 127.0.0.1:7781 ZAPROSZENIE
+get=https://github.com/krzysztofchojka/junk-db/releases/latest/download/get.sh
+curl -fsSL $get | sudo sh -s init -name wawa -listen 0.0.0.0:7781 -addr http://1.2.3.4:7781
+sudo -u junkdb junk-db /var/lib/junk-db user ania          # konto panelu
 ```
 
-Bez `-addr` serwer jest traktowany jak za NAT-em i sam łączy się z pozostałymi. Dla świadka dodaj `JDB_WITNESS=1` przed `dist/install.sh`.
+Następne dodasz w panelu: Serwery → Dodaj serwer poda gotowe polecenie. Nową wersję instaluje `curl -fsSL $get | sudo sh -s update`, serwer po serwerze. Skrypt sprawdza podpis wydania. Ze źródeł: `make release`, potem `sudo dist/install.sh …` (potrzebne Go).
+
+Bez `-addr` serwer jest traktowany jak za NAT-em i sam łączy się z pozostałymi. Dla świadka dodaj `JDB_WITNESS=1` przed `sh`.
 
 ```sh
 alias jdb='sudo -u junkdb junk-db /var/lib/junk-db'
