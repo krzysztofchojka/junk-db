@@ -27,6 +27,7 @@ import (
 
 // Store: miejsce na kopie. Nazwy to baza/czas.jdb.
 type Store interface {
+	String() string
 	Put(ctx context.Context, name string, r io.Reader) error
 	Get(ctx context.Context, name string) (io.ReadCloser, error)
 	List(ctx context.Context, prefix string) ([]Item, error)
@@ -43,10 +44,13 @@ type Target struct {
 	URL    string `json:"url"` // https://host/bucket/folder albo dir:/ścieżka
 	Key    string `json:"key,omitempty"`
 	Secret string `json:"secret,omitempty"`
-	Keep   int    `json:"keep"` // ile ostatnich kopii każdej bazy zostawić
+	Keep   int    `json:"keep"`            // ile ostatnich kopii każdej bazy zostawić
+	Nodes  []Node `json:"nodes,omitempty"` // junk-cloud: serwery znane przy ustawianiu
 }
 
-func Open(t Target) (Store, error) {
+// Open wybiera serwer raz: wysyłanie w częściach musi skończyć się tam, gdzie
+// się zaczęło. Dlatego magazyn otwieramy od nowa do każdej operacji.
+func Open(ctx context.Context, t Target) (Store, error) {
 	if d, ok := strings.CutPrefix(t.URL, "dir:"); ok {
 		if !filepath.IsAbs(d) {
 			return nil, errors.New("folder na kopie musi mieć pełną ścieżkę")
@@ -61,6 +65,15 @@ func Open(t Target) (Store, error) {
 	if b == "" {
 		return nil, errors.New("w adresie S3 brakuje nazwy bucketu")
 	}
+	if len(t.Nodes) > 0 {
+		f, err := fastest(ctx, t)
+		if err != nil {
+			return nil, err
+		}
+		if u, err = url.Parse(f); err != nil {
+			return nil, err
+		}
+	}
 	c, err := minio.New(u.Host, &minio.Options{Creds: credentials.NewStaticV4(t.Key, t.Secret, ""), Secure: u.Scheme == "https", BucketLookup: minio.BucketLookupPath})
 	if err != nil {
 		return nil, err
@@ -68,12 +81,13 @@ func Open(t Target) (Store, error) {
 	if pre != "" {
 		pre += "/"
 	}
-	return &s3{c, b, pre}, nil
+	return &s3{c, b, pre, u.Host}, nil
 }
 
 type s3 struct {
 	c           *minio.Client
 	bucket, pre string
+	host        string
 }
 
 func (s *s3) Put(ctx context.Context, name string, r io.Reader) error {
@@ -96,7 +110,11 @@ func (s *s3) Delete(ctx context.Context, name string) error {
 	return s.c.RemoveObject(ctx, s.bucket, s.pre+name, minio.RemoveObjectOptions{})
 }
 
+func (s *s3) String() string { return s.host }
+
 type dir string
+
+func (d dir) String() string { return string(d) }
 
 func (d dir) path(name string) (string, error) {
 	if !filepath.IsLocal(name) {

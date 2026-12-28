@@ -32,8 +32,8 @@ const usage = `junk-db KATALOG POLECENIE
   url    BAZA                                           adresy: główny i odczyt
   switch BAZA SERWER                                    planowane przełączenie
 
-  backup-to [-keep N] ADRES                             miejsce na kopie: https://serwer/bucket albo
-                                                        dir:/folder; klucz i sekret S3 ze stdin
+  backup-to [-keep N] ADRES                             miejsce na kopie: panel junk-cloud lub S3
+                                                        (https://adres/bucket) albo dir:/folder; klucz i sekret S3 ze stdin
   backup BAZA                                           kopia teraz (co dobę robi się sama)
   backups                                               lista kopii
   restore [-port P] KOPIA NOWA_NAZWA SERWER[,SERWER…]   odtwarza jako nową bazę

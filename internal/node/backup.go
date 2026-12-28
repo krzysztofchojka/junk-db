@@ -41,47 +41,54 @@ func (n *Node) target() (t backup.Target, s backup.Store, err error) {
 		return t, nil, err
 	}
 	if err = json.Unmarshal(p, &t); err == nil {
-		s, err = backup.Open(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		defer cancel()
+		s, err = backup.Open(ctx, t)
 	}
 	return
 }
 
-func (n *Node) setTarget(t backup.Target) error {
+func (n *Node) setTarget(t backup.Target) (string, error) {
 	if n.cfg.Role != "data" {
-		return errors.New("ustaw to z serwera z danymi")
+		return "", errors.New("ustaw to z serwera z danymi")
 	}
 	if t.Keep < 1 {
-		return errors.New("zostaw co najmniej jedną kopię")
+		return "", errors.New("zostaw co najmniej jedną kopię")
 	}
-	s, err := backup.Open(t)
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	backup.Discover(ctx, &t)
+	s, err := backup.Open(ctx, t)
+	if err != nil {
+		return "", err
+	}
 	// Próba zapisu, odczytu i usunięcia, zanim ktoś na tym polegnie.
 	name := "proba/" + time.Now().UTC().Format(stamp) + ".jdb"
 	if err := s.Put(ctx, name, strings.NewReader("junk-db")); err != nil {
-		return fmt.Errorf("próbny zapis: %w", err)
+		return "", fmt.Errorf("próbny zapis: %w", err)
 	}
 	r, err := s.Get(ctx, name)
 	if err != nil {
-		return fmt.Errorf("próbny odczyt: %w", err)
+		return "", fmt.Errorf("próbny odczyt: %w", err)
 	}
 	b, err := io.ReadAll(r)
 	r.Close()
 	if err != nil || string(b) != "junk-db" {
-		return fmt.Errorf("próbny odczyt zwrócił co innego: %v", err)
+		return "", fmt.Errorf("próbny odczyt zwrócił co innego: %v", err)
 	}
 	if err := s.Delete(ctx, name); err != nil {
-		return fmt.Errorf("próbne usunięcie: %w", err)
+		return "", fmt.Errorf("próbne usunięcie: %w", err)
 	}
 	p, _ := json.Marshal(t)
 	x, err := sealed(n.cfg.DataKey, "\x00backup", p)
 	if err != nil {
-		return err
+		return "", err
 	}
-	return n.apply(state.Cmd{Op: "backup", Raw: x})
+	msg := "Zapis, odczyt i usuwanie działają: " + s.String()
+	if len(t.Nodes) > 0 {
+		msg += fmt.Sprintf("\nTo junk-cloud (serwerów: %d); do każdej kopii wybiorę najszybszy działający.", len(t.Nodes))
+	}
+	return msg, n.apply(state.Cmd{Op: "backup", Raw: x})
 }
 
 // backupNow robi kopię na głównym serwerze bazy.

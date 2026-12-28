@@ -37,12 +37,14 @@ Port odczytu może być chwilę spóźniony. Aplikacja musi umieć ponowić zerw
 ## Kopie zapasowe
 
 ```sh
-jdb backup-to -keep 14 https://s3.example.com/kopie   # np. junk-cloud; pyta o klucz i sekret
+jdb backup-to -keep 14 https://cloud.example.com/kopie # adres/bucket; pyta o klucz i sekret
 jdb rescue                                            # klucz ratunkowy: zapisz go poza serwerami
 jdb backup sklep                                      # teraz; poza tym raz na dobę samo
 jdb backups
 jdb restore -port 15442 sklep/20260101-030000.jdb sklep_kopia wawa,dom
 ```
+
+Adresem może być dowolne S3 albo **panel junk-cloud**. Wtedy junk-db sam pobiera listę serwerów i do każdej kopii wybiera najszybszy działający, więc awaria jednego nie zatrzymuje backupów. Jeśli bucket leży tylko na tym samym komputerze co baza, taka kopia nie chroni przed jego utratą: ustaw w junk-cloud kopie na innych dyskach.
 
 Kopia jest szyfrowana (AES-256-GCM), zanim opuści serwer. Odtwarzanie zawsze tworzy nową bazę i nigdy nie nadpisuje istniejącej. Nazwa bazy i użytkownika w środku zostają stare, a adres poda `jdb url`. Na razie wracasz do chwili zrobienia kopii, nie do dowolnej minuty.
 

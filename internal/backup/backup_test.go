@@ -6,7 +6,11 @@ import (
 	"crypto/rand"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestCrypt(t *testing.T) {
@@ -48,7 +52,7 @@ func TestCrypt(t *testing.T) {
 }
 
 func TestPrune(t *testing.T) {
-	s, err := Open(Target{URL: "dir:" + t.TempDir()})
+	s, err := Open(context.Background(), Target{URL: "dir:" + t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,5 +72,69 @@ func TestPrune(t *testing.T) {
 	}
 	if s.Put(ctx, "../x", bytes.NewReader(nil)) == nil {
 		t.Fatal("wyjście poza folder")
+	}
+}
+
+// Trzy serwery: szybki, wolny i podszywający się. Strona z listą może zniknąć.
+func TestFastest(t *testing.T) {
+	srv := map[string]*httptest.Server{}
+	var list string
+	down := map[string]bool{}
+	mk := func(name, id string, d time.Duration) {
+		s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case down[name]:
+				w.WriteHeader(502)
+			case r.URL.Path == "/-/ping":
+				time.Sleep(d)
+				fmt.Fprintf(w, `{"node":%q}`, id)
+			case r.URL.Path == "/nodes.json" && name == "site", r.URL.Path == "/-/v1/nodes":
+				io.WriteString(w, list)
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		t.Cleanup(s.Close)
+		srv[name] = s
+	}
+	mk("site", "", 0)
+	mk("fast", "f", 0)
+	mk("slow", "s", 60*time.Millisecond)
+	mk("fake", "inny", 0)
+	list = fmt.Sprintf(`{"site":%q,"nodes":[{"id":"s","s3":%q},{"id":"f","s3":%q},{"id":"x","s3":%q},{"id":"o","s3":"http://obcy.example"}]}`,
+		srv["site"].URL, srv["slow"].URL, srv["fast"].URL, srv["fake"].URL)
+	ctx := context.Background()
+	g := Target{URL: srv["site"].URL + "/kopie/x"}
+	Discover(ctx, &g)
+	if len(g.Nodes) != 3 {
+		t.Fatalf("lista: %v", g.Nodes)
+	}
+	want := func(name string) {
+		t.Helper()
+		s, err := Open(ctx, g)
+		if name == "" {
+			if err == nil {
+				t.Fatal("wybrano serwer, choć żaden nie działa")
+			}
+			return
+		}
+		if err != nil || "http://"+s.String() != srv[name].URL {
+			t.Fatalf("chciałem %s, mam %v, %v", name, s, err)
+		}
+	}
+	want("fast")
+	down["fast"] = true
+	want("slow")
+	down["site"] = true // lista od działającego serwera
+	want("slow")
+	down["fast"] = false
+	want("fast")
+	down["fast"], down["slow"] = true, true
+	want("")
+	plain := Target{URL: srv["fake"].URL + "/b"}
+	list = "{}"
+	Discover(ctx, &plain)
+	if s, err := Open(ctx, plain); err != nil || !strings.Contains(srv["fake"].URL, s.String()) {
+		t.Fatal("zwykłe S3", s, err)
 	}
 }

@@ -135,7 +135,7 @@ func (n *Node) do(q Req) (string, error) {
 		return "", n.createDB(state.DB{Name: q.Name, Engine: q.Engine, Port: q.Port, Members: ids, Safe: q.Safe},
 			engine.Secret{Super: hexed(24), Repl: hexed(24), App: hexed(16)})
 	case "backup-to":
-		return "", n.setTarget(q.Target)
+		return n.setTarget(q.Target)
 	case "backup":
 		d, ok := n.db(q.Name)
 		if !ok {
