@@ -140,6 +140,7 @@ func (n *Node) upgradeStep(s state.State) {
 
 // upgrader wykonuje aktualizację, gdy przyjdzie kolej na ten serwer.
 func (n *Node) upgrader(ctx context.Context) {
+	born := time.Now()
 	healthy, check, started, at := false, time.Time{}, "", time.Time{}
 	for ctx.Err() == nil {
 		select {
@@ -158,6 +159,11 @@ func (n *Node) upgrader(ctx context.Context) {
 		if n.cfg.Role == "data" && time.Since(check) > 6*time.Hour {
 			check = time.Now()
 			go n.checkLatest(ctx)
+		}
+		// Poprzedni instalator pracuje jeszcze chwilę po naszym starcie, a systemd
+		// nie zauważyłby paczki odłożonej w tym czasie.
+		if time.Since(born) < 20*time.Second {
+			continue
 		}
 		n.mu.Lock()
 		u := n.view.Update

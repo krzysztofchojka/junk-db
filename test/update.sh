@@ -32,7 +32,8 @@ publish 0.90.2; j update 2>"$D/j" || die "polecenie update"
 wait_for "zaktualizowana do 0.90.2" 90 'junk-db version' 0.90.2
 wait_for "sieć uznała aktualizację za skończoną" 60 'j status -json | python3 -c "import json,sys; print(json.load(sys.stdin)[\"state\"].get(\"update\"))"' None
 wait_for "baza działa po aktualizacji" 30 'q "insert into x values(1); select 1"' 1
-sleep 6; [ "$(systemctl show -p Result --value junk-db-update)" = success ] || die "jednostka aktualizacji"
+wait_for "instalator skończył" 20 'systemctl show -p ActiveState --value junk-db-update' inactive
+[ "$(systemctl show -p Result --value junk-db-update)" = success ] || die "jednostka aktualizacji"
 
 # Przejęte konto usługi próbuje oszukać instalatora działającego jako root.
 sum=$(sha256sum /usr/local/bin/junk-db)
