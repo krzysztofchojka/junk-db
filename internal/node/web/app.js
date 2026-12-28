@@ -51,7 +51,7 @@ const field = (l, el, hint) => h('label.f', {}, h('span', {}, l), el, hint && h(
 const inp = (name, v = '', a = {}) => h('input', {name, value: v, autocomplete: 'off', ...a});
 const passField = (l = 'Twoje hasło do panelu') => field(l, inp('pass', '', {type: 'password', autocomplete: 'current-password', required: true}));
 const radio = (name, v, on, t, small, a = {}) => h('label.opt', {}, h('input', {type: 'radio', name, value: v, checked: on, ...a}), h('span', {}, h('b', {}, t), h('small', {}, small)));
-const copy = t => h('div.code', {}, h('pre', {style: 'padding-right:90px'}, t), btn('Kopiuj', e => { const b = e.currentTarget; navigator.clipboard.writeText(t).then(() => { b.textContent = 'Skopiowane'; setTimeout(() => { b.textContent = 'Kopiuj'; }, 2000); }, () => toast('Przeglądarka nie pozwala kopiować. Zaznacz tekst ręcznie.', true)); }));
+const copy = (t, view = t) => h('div.code', {}, h('pre', {style: 'padding-right:90px'}, view), btn('Kopiuj', e => { const b = e.currentTarget; navigator.clipboard.writeText(t).then(() => { b.textContent = 'Skopiowane'; setTimeout(() => { b.textContent = 'Kopiuj'; }, 2000); }, () => toast('Przeglądarka nie pozwala kopiować. Zaznacz tekst ręcznie.', true)); }));
 
 function modal(title, body, ok, go, bad) {
   const err = h('div', {'aria-live': 'assertive'});
@@ -351,7 +351,7 @@ async function servers() {
 const srv = () => net.cloud && btn('Serwer: ' + (net.current()?.name || '?'), servers, '.who');
 
 let doc = null;
-const viewDocs = () => [h('div.top', {}, h('h1', {}, 'Dokumentacja')), doc ??= docs(h, copy)];
+const viewDocs = () => [h('div.top', {}, h('h1', {}, 'Dokumentacja')), doc ??= docs(h, copy, m => toast(m, true))];
 // Dokumentację można czytać bez konta.
 function guest() {
   $('#app').replaceChildren(h('header', {}, h('div.logo', {}, h('img', {src: 'icon.svg', alt: ''}), 'junk-db'), h('span.sp'), h('a.btn', {href: '#bazy'}, 'Zaloguj')), h('main.docpage', {}, viewDocs()));

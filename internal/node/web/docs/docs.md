@@ -1,3 +1,5 @@
+# junk-db: dokumentacja
+
 ## Zacznij tutaj
 
 junk-db to zwykłe bazy danych: **PostgreSQL**, **MariaDB** (zgodna z MySQL) i **MongoDB**. Każda baza leży na co najmniej dwóch serwerach. Gdy jeden padnie, drugi przejmuje jego pracę sam, zwykle w kilkanaście sekund.
@@ -6,10 +8,10 @@ W aplikacji używasz tych samych bibliotek co zawsze. Nowe jest tylko to, **jak 
 
 | Gdzie działa aplikacja | Jak się łączyć |
 |---|---|
-| Na serwerze, który należy do sieci junk-db | [Bezpośrednio przez 127.0.0.1](#dokumentacja/lokalnie) |
-| Na innym serwerze, w kontenerze albo na Twoim komputerze | [Programem junk-db-connect](#dokumentacja/connect), z kluczem |
-| Na hostingu, gdzie nie uruchomisz programu, albo w funkcji serverless | [Naszą klasą dla PHP lub Node.js](#dokumentacja/klasa), z kluczem |
-| WordPress lub inna gotowa aplikacja na takim hostingu | [Przez publiczny port](#dokumentacja/port) |
+| Na serwerze, który należy do sieci junk-db | [Bezpośrednio przez 127.0.0.1](#aplikacja-na-serwerze-junk-db) |
+| Na innym serwerze, w kontenerze albo na Twoim komputerze | [Programem junk-db-connect](#aplikacja-poza-siecią-junk-db-connect), z kluczem |
+| Na hostingu, gdzie nie uruchomisz programu, albo w funkcji serverless | [Naszą klasą dla PHP lub Node.js](#bez-programu-nasza-klasa), z kluczem |
+| WordPress lub inna gotowa aplikacja na takim hostingu | [Przez publiczny port](#publiczny-port) |
 
 Jeśli możesz wybierać, bierz sposób z góry tabeli: jest szybszy i działa z każdą biblioteką.
 
@@ -28,7 +30,7 @@ W przykładach baza nazywa się `sklep`. Podstaw swoją nazwę, port i hasło z 
 - **Głosowanie** decyduje, kto jest główny. Dlatego w sieci są co najmniej trzy serwery: większość musi się zgodzić, że główny zniknął. Trzeci może być malutki i nie trzymać danych.
 - **Adres się nie zmienia.** Aplikacja łączy się z lokalnym portem, a junk-db prowadzi połączenie szyfrowanym tunelem do serwera, który jest teraz główny.
 
-Po awarii otwarte połączenia zrywają się, a nowe trafiają już do nowego głównego. Aplikacja musi więc umieć [połączyć się ponownie](#dokumentacja/awaria).
+Po awarii otwarte połączenia zrywają się, a nowe trafiają już do nowego głównego. Aplikacja musi więc umieć [połączyć się ponownie](#gdy-serwer-padnie).
 
 ### Dwa porty
 
@@ -41,7 +43,7 @@ Każda baza ma dwa porty obok siebie, na przykład:
 
 Port odczytu jest szybki, gdy główny jest daleko, ale może być o ułamek sekundy w tyle. Nie czytaj z niego tego, co aplikacja przed chwilą zapisała. Na początek wystarczy pierwszy port.
 
-## Aplikacja na serwerze junk-db {lokalnie}
+## Aplikacja na serwerze junk-db
 
 Każdy serwer z danymi w sieci junk-db podaje **wszystkie** bazy pod `127.0.0.1`, także te, których sam nie trzyma. Skopiuj adres z **Bazy → Połącz aplikację**:
 
@@ -51,11 +53,11 @@ mysql://sklep:HASŁO@127.0.0.1:13306/sklep
 mongodb://sklep:HASŁO@127.0.0.1:17017/sklep?directConnection=true&w=majority
 ```
 
-Wklej go do ustawień aplikacji, na przykład do zmiennej `DATABASE_URL`, i przejdź do przykładów dla [Node.js](#dokumentacja/node) albo [PHP](#dokumentacja/php). Szyfrowania nie włączaj: do `127.0.0.1` nie jest potrzebne, a między serwerami junk-db szyfruje sam.
+Wklej go do ustawień aplikacji, na przykład do zmiennej `DATABASE_URL`, i przejdź do przykładów dla [Node.js](#nodejs) albo [PHP](#php). Szyfrowania nie włączaj: do `127.0.0.1` nie jest potrzebne, a między serwerami junk-db szyfruje sam.
 
 Pisz `127.0.0.1`, a nie `localhost`. PHP i MySQL pod nazwą `localhost` szukają pliku gniazda zamiast portu.
 
-## Aplikacja poza siecią: junk-db-connect {connect}
+## Aplikacja poza siecią: junk-db-connect
 
 `junk-db-connect` to mały program, który stoi obok aplikacji i daje jej taki sam lokalny port jak wyżej. Łączy się przez zwykłe HTTPS (port 443), więc działa zza NAT-u i zapory, a po awarii sam przechodzi na inny serwer. Kod aplikacji jest identyczny jak na serwerze junk-db.
 
@@ -83,7 +85,7 @@ Program wypisze porty. Gdy są zajęte, zmień je przez `-port 25432`.
 
 **Docker:** `127.0.0.1` w kontenerze to sam kontener, a nie komputer. Uruchom `junk-db-connect` w tym samym kontenerze co aplikacja albo użyj `--network host`.
 
-## Bez programu: nasza klasa {klasa}
+## Bez programu: nasza klasa
 
 Gdy nie możesz uruchomić `junk-db-connect`, użyj klasy **JunkDB** dla PHP albo Node.js. To jeden plik bez dodatkowych paczek. Wysyła zapytania SQL przez HTTPS do serwera junk-db, a gdy ten nie odpowiada, próbuje następnego.
 
@@ -100,11 +102,11 @@ Utwórz klucz tak samo: **Bazy → Dostęp z zewnątrz → Nowy klucz**. Trzymaj
 
 Parametry zapisujesz jako `$1`, `$2` w PostgreSQL i `?` w MariaDB. Zawsze przekazuj dane parametrami, nigdy nie doklejaj ich do zapytania.
 
-### PHP
+### Klasa w PHP
 
 Wgraj plik obok swojego kodu. Potrzebne jest PHP 7.4 lub nowsze z rozszerzeniem curl.
 
-{{junkdb.php}}
+[Pobierz junkdb.php](junkdb.php)
 
 ```php
 <?php
@@ -129,11 +131,11 @@ W MariaDB pisz `?` zamiast `$1` i `auto_increment` zamiast `serial`. Numer noweg
 
 Błędy, także błędy SQL, przychodzą jako wyjątek `JunkDBException`.
 
-### Node.js
+### Klasa w Node.js
 
 Potrzebny jest Node 18 lub nowszy. Klasa działa też w Cloudflare Workers, Deno i Bun.
 
-{{junkdb.mjs}}
+[Pobierz junkdb.mjs](junkdb.mjs)
 
 ```js
 import {JunkDB} from './junkdb.mjs';
@@ -156,7 +158,7 @@ await db.transaction([
 
 W MariaDB numer nowego wiersza zwraca `(await db.exec(…)).insertId`. Błędy przychodzą jako `JunkDBError`.
 
-## Node.js {node}
+## Node.js
 
 Te przykłady działają na serwerze junk-db i z `junk-db-connect`. Adres z panelu włóż do zmiennej `DATABASE_URL`.
 
@@ -213,9 +215,9 @@ await client.close(); // tylko w skrypcie; serwer WWW trzyma połączenie cały 
 
 W Mongoose wystarczy `await mongoose.connect(process.env.DATABASE_URL)`. Zostaw w adresie `directConnection=true`, bo bez tego sterownik się nie połączy, i `w=majority`, bo inaczej awaria może zabrać ostatnie zapisy.
 
-## PHP {php}
+## PHP
 
-Te przykłady działają na serwerze junk-db i z `junk-db-connect`. Na zwykłym hostingu użyj [naszej klasy](#dokumentacja/klasa) albo [publicznego portu](#dokumentacja/port).
+Te przykłady działają na serwerze junk-db i z `junk-db-connect`. Na zwykłym hostingu użyj [naszej klasy](#bez-programu-nasza-klasa) albo [publicznego portu](#publiczny-port).
 
 ### PostgreSQL (PDO)
 
@@ -269,7 +271,7 @@ define('DB_PASSWORD', 'HASŁO');
 define('DB_HOST', '127.0.0.1:13306');
 ```
 
-## Publiczny port {port}
+## Publiczny port
 
 Dla WordPressa i innych gotowych aplikacji na hostingu, gdzie nie uruchomisz programu. Baza jest wtedy widoczna w internecie, ale tylko dla podanych adresów IP i tylko przez TLS.
 
@@ -279,7 +281,7 @@ Dla WordPressa i innych gotowych aplikacji na hostingu, gdzie nie uruchomisz pro
 
 Wystaw bazę na dwóch serwerach, żeby awaria jednego nie odcięła aplikacji. Sterowniki PostgreSQL same przejdą na drugi adres. W MariaDB i MongoDB aplikacja musi spróbować go sama.
 
-## Gdy serwer padnie {awaria}
+## Gdy serwer padnie
 
 Przełączenie zaplanowane w panelu trwa kilka sekund, a po nagłej awarii zwykle kilkanaście. W tym czasie zapytania kończą się błędem albo czekają. Potem działa ten sam adres. Aplikacja powinna spróbować ponownie, zamiast od razu pokazywać błąd:
 
@@ -320,7 +322,7 @@ insert ignore into zamowienia (id, kwota) values (?, ?);                        
 
 Nasza klasa też nie powtarza zapisu, którego los jest nieznany: zgłasza błąd „Połączenie zerwane w trakcie zapisu”. Odczyty powtarza sama.
 
-## Inny język: zwykłe HTTP {http}
+## Inny język: zwykłe HTTP
 
 Klasa JunkDB korzysta z prostego API, którego możesz użyć w każdym języku. Działa dla PostgreSQL i MariaDB:
 
@@ -340,7 +342,7 @@ curl https://s1.db.example.com/-/v1/sql \
 - Błąd ma postać `{"error": "…"}` i kod HTTP inny niż 200.
 - Gdy serwer nie odpowiada, spróbuj następnego adresu z listy `u`.
 
-## Gdy coś nie działa {bledy}
+## Gdy coś nie działa
 
 | Objaw | Co sprawdzić |
 |---|---|
