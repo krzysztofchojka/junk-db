@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
+
 	"junkdb/internal/engine"
 	"junkdb/internal/maria"
 	"junkdb/internal/mesh"
@@ -672,8 +674,20 @@ func (r *run) fetch() (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
-	return c, nil
+	z, err := zstd.NewReader(c, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	return packed{z, c}, nil
 }
+
+type packed struct {
+	*zstd.Decoder
+	c net.Conn
+}
+
+func (p packed) Close() error { p.Decoder.Close(); return p.c.Close() }
 
 func (n *Node) serveClone(from, name string, c net.Conn) {
 	defer c.Close()
@@ -683,7 +697,15 @@ func (n *Node) serveClone(from, name string, c net.Conn) {
 	if r == nil || n.role(from) != "data" || !r.open.Load() {
 		return
 	}
-	if err := r.pg.Backup(context.Background(), c); err != nil {
+	// Łącza między serwerami bywają wolne, a świeże pliki InnoDB to głównie zera.
+	z, err := zstd.NewWriter(c, zstd.WithEncoderConcurrency(1))
+	if err == nil {
+		// Przy błędzie nie kończymy strumienia, więc odbiorca pozna, że jest ucięty.
+		if err = r.pg.Backup(context.Background(), z); err == nil {
+			err = z.Close()
+		}
+	}
+	if err != nil {
 		log.Printf("%s: wysyłanie kopii: %v", name, err)
 	}
 }

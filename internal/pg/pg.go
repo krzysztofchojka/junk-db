@@ -198,7 +198,7 @@ func (p *PG) Clone(ctx context.Context) error {
 	}
 	c := *p
 	c.Sec.Super = p.Sec.Repl // PGPASSWORD
-	if err := c.run(ctx, "pg_basebackup", "-h", "127.0.0.1", "-p", fmt.Sprint(p.Port), "-U", "junkdb_repl", "-D", n, "-X", "stream", "-c", "fast"); err != nil {
+	if err := c.run(ctx, "pg_basebackup", "-h", "127.0.0.1", "-p", fmt.Sprint(p.Port), "-U", "junkdb_repl", "-D", n, "-X", "stream", "-c", "fast", "--compress=server-zstd:3"); err != nil {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(n, "standby.signal"), nil, 0o600); err != nil {

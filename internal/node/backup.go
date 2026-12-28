@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
+
 	"junkdb/internal/backup"
 	"junkdb/internal/state"
 )
@@ -104,9 +106,15 @@ func (r *run) backupNow(ctx context.Context) (string, error) {
 	go func() {
 		// Nagłówek wystarcza, by odtworzyć bazę nawet w zupełnie nowej sieci.
 		h, _ := json.Marshal(backupHead{d.Engine, d.User(), d.Secret, d.Name})
-		_, err := fmt.Fprintf(eng, "%s\n", h)
+		z, err := zstd.NewWriter(eng, zstd.WithEncoderConcurrency(1))
 		if err == nil {
-			err = r.pg.Backup(ctx, eng)
+			_, err = fmt.Fprintf(z, "%s\n", h)
+		}
+		if err == nil {
+			err = r.pg.Backup(ctx, z)
+		}
+		if err == nil {
+			err = z.Close()
 		}
 		eng.CloseWithError(err) // nil = zwykły koniec
 	}()
@@ -122,6 +130,13 @@ func (r *run) backupNow(ctx context.Context) (string, error) {
 	}
 	return name, nil
 }
+
+type packedFile struct {
+	z *zstd.Decoder
+	c io.Closer
+}
+
+func (p packedFile) Close() error { p.z.Close(); return p.c.Close() }
 
 type backupHead struct {
 	Engine string `json:"engine"`
@@ -144,7 +159,11 @@ func (n *Node) openBackup(ctx context.Context, name string) (h backupHead, body 
 			r.Close()
 		}
 	}()
-	p, err := backup.Decrypt(r, n.cfg.DataKey, name)
+	e, err := backup.Decrypt(r, n.cfg.DataKey, name)
+	if err != nil {
+		return
+	}
+	p, err := zstd.NewReader(e, zstd.WithDecoderConcurrency(1))
 	if err != nil {
 		return
 	}
@@ -154,7 +173,7 @@ func (n *Node) openBackup(ctx context.Context, name string) (h backupHead, body 
 			return
 		}
 		if one[0] == '\n' {
-			return h, p, r, json.Unmarshal(line, &h)
+			return h, p, packedFile{p, r}, json.Unmarshal(line, &h)
 		}
 	}
 	err = errors.New("uszkodzony początek kopii")
