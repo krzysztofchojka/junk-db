@@ -43,8 +43,8 @@ export function docs(h, copy) {
   const box = h('div.b.doc', {}, 'Wczytuję…');
   const el = h('section.card', {}, box);
   el.go = () => { const x = document.getElementById('d-' + location.hash.split('/')[1]); if (x) x.scrollIntoView(); else scrollTo(0, 0); };
-  el.load = () => fetch(file('docs.md')).then(r => { if (!r.ok) throw 0; return r.text(); })
-    .then(t => { box.replaceChildren(...render(t)); el.ready = true; el.go(); }).catch(() => box.replaceChildren('Nie udało się wczytać dokumentacji. Odśwież stronę.'));
+  el.load = () => fetch(file('docs.md'), {signal: AbortSignal.timeout(10000)}).then(r => { if (!r.ok) throw 0; return r.text(); })
+    .then(t => { box.replaceChildren(...render(t)); el.ready = true; el.go(); }).catch(() => { box.replaceChildren('Nie udało się wczytać dokumentacji. Próbuję dalej…'); setTimeout(el.load, 5000); });
   el.load();
   return el;
 }

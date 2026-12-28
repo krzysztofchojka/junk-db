@@ -400,7 +400,7 @@ async function refresh(force) {
     if (!$('.modal') && (force || now !== drawn && view !== 'dokumentacja')) { drawn = now; draw(); }
   } catch (e) { if (e.down) { S = null; drawn = ''; down(); } } finally { busy = false; }
 }
-async function start() { drawn = ''; await refresh(true); if (S) loadBackups(); }
+async function start() { drawn = ''; if (!S && view === 'dokumentacja') guest(); await refresh(true); if (S) loadBackups(); }
 addEventListener('hashchange', () => {
   const was = view;
   view = hash();
