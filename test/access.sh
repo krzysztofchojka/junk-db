@@ -7,7 +7,8 @@ S=$(realpath "$1"); R=/opt/junk-db; A=$(dpkg --print-architecture); L=$(uname -m
 D=$(mktemp -d /tmp/jdbacc.XXXXXX); B=$S/junk-db-linux-$A; C=$S/junk-db-connect-linux-$A; pids=()
 stop() { pkill -KILL -f "$D/$1"; } # serwer razem z silnikami
 trap 'stop ""; kill "${pids[@]}" 2>/dev/null; wait 2>/dev/null; rm -rf "$D"' EXIT
-die() { echo "${CI:+::error::}BŁĄD: $*"; tail -n 25 "$D"/*.log; exit 1; }
+why() { tail -n 25 "$D"/*.log | grep -v raft:; }
+die() { echo "BŁĄD: $*"; why; [ -z "${CI:-}" ] || echo "::error::$* $(why | tail -c 3500 | sed ':a;N;$!ba;s/\n/%0A/g')"; exit 1; }
 ok() { echo "ok: $*"; }
 bg() { local l=$1; shift; setsid "$@" >"$D/$l.log" 2>&1 </dev/null & pids+=($!); }
 try() { local n=$1; shift; for _ in $(seq "$n"); do "$@" >"$D/try" 2>&1 && return 0; sleep 1; done; cat "$D/try"; return 1; }

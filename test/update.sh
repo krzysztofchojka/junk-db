@@ -18,15 +18,17 @@ if [ "$1" = build ]; then
 fi
 [ ! -e /usr/local/bin/junk-db ] || { echo "Tu jest już junk-db, nie ruszam."; exit 1; }
 u=/var/lib/junk-db/updates; as() { setpriv --reuid=junkdb --regid=junkdb --init-groups "$@"; }; j() { as junk-db /var/lib/junk-db "$@"; }
-die() { echo "BŁĄD: $*"; journalctl -u junk-db -u junk-db-update --no-pager | tail -60; exit 1; }
+why() { journalctl -u junk-db -u junk-db-update --no-pager -o cat | grep -v raft: | tail -40; cat "$D/j" 2>/dev/null; }
+die() { echo "BŁĄD: $*"; why; [ -z "${CI:-}${SUDO_USER:-}" ] || echo "::error::$* $(why | tail -c 3500 | sed ':a;N;$!ba;s/\n/%0A/g')"; exit 1; }
 wait_for() { for _ in $(seq "$2"); do [ "$(eval "$3" 2>/dev/null)" = "$4" ] && { echo "ok: $1"; return; }; sleep 1; done; die "$1"; }
 publish() { cp "$D/www/download/v$1"/{VERSION,SHA256SUMS,SHA256SUMS.sig} "$D/www/latest/download/"; }
+trap 'die "linia $LINENO"' ERR
 (cd "$D/www" && exec python3 -m http.server 8900 --bind 127.0.0.1) >/dev/null 2>&1 & trap "kill $!" EXIT
 "$D/0.90.1/install.sh" init -name t -listen 127.0.0.1:7781
 q() { psql -qAtX "$(j url proba | head -1)" -c "$1"; }
 wait_for "baza utworzona" 30 'j create proba t; echo $?' 0
 wait_for "baza działa na 0.90.1" 30 'q "create table if not exists x(i int); select 1"' 1
-publish 0.90.2; j update
+publish 0.90.2; j update 2>"$D/j" || die "polecenie update"
 wait_for "zaktualizowana do 0.90.2" 90 'junk-db version' 0.90.2
 wait_for "sieć uznała aktualizację za skończoną" 60 'j status -json | python3 -c "import json,sys; print(json.load(sys.stdin)[\"state\"].get(\"update\"))"' None
 wait_for "baza działa po aktualizacji" 30 'q "insert into x values(1); select 1"' 1
@@ -47,7 +49,7 @@ log=$(journalctl -u junk-db-update --no-pager)
 [[ $log == *"podpis wydania się nie zgadza"* && $log == *"nie jest nowsza"* ]] || die "instalator nie sprawdził paczek"
 echo "ok: bez podpisu, starsza wersja, dowiązanie i potok odrzucone"
 
-publish 0.90.3; j update
+publish 0.90.3; j update 2>"$D/j" || die "drugie polecenie update"
 wait_for "wadliwe wydanie zatrzymane, powód widoczny" 120 'j status | grep -c "0.90.3 stanęła"' 1
 j status | grep stanęła
 wait_for "została wersja 0.90.2" 5 'junk-db version' 0.90.2
