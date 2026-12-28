@@ -88,6 +88,8 @@ try 60 my_ 'insert into t(s) values ("b")' || die "MariaDB po awarii"; ok "Maria
 [ "$(psql_ 'select count(*) from t where id in (1,2)')" = 2 ] || die "zginął zapis"
 [ -z "$php" ] || { KP=$kp php -r 'require $argv[1]; $p=new JunkDB(getenv("KP")); $p->exec("insert into t values (3)"); exit(count($p->query("select 1 from t where id in (1,2,3)"))===3?0:1);' "$S/junkdb.php" || die "PHP po awarii"; ok "PHP samo przeszło na drugi serwer"; }
 has "publiczny port po awarii (drugi host z listy)" "$(pub 'select 7')" 7
+"$B" "$D/b" access maria drugi >/dev/null; "$B" "$D/b" access-off maria test && sleep 4 && has "usunięty klucz nie działa" "$(api "$(sec "$km")" '{"queries":[{"sql":"select 1"}]}' 2)" 'Nieprawidłowy'
+grep -q 'odrzucił klucz' "$D/cm.log" || die "tunel MariaDB nie został zerwany"
 # Usunięcie bazy odbiera klucze, także trwającym połączeniom.
 echo pga | "$B" "$D/b" delete pga 2>/dev/null || die delete; sleep 5
 has "po usunięciu bazy klucz nie działa" "$(api $sp '{"queries":[{"sql":"select 1"}]}' 2)" 'Nieprawidłowy'

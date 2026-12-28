@@ -13,8 +13,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with: {go-version-file: go.mod}
       - run: go vet ./... && go test ./...
       - run: make release && sudo dist/install.sh engine
@@ -27,8 +27,8 @@ jobs:
       matrix: {os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]}
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with: {go-version-file: go.mod}
       - run: make release
       - run: |
@@ -43,8 +43,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with: {go-version-file: go.mod}
       - run: |
           make packages && sudo dist/install.sh engine; mkdir t
@@ -54,8 +54,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
         with: {go-version-file: go.mod}
       - run: test/update.sh build /tmp/wydania && sudo test/update.sh run /tmp/wydania
   wydanie:
@@ -64,9 +64,9 @@ jobs:
     runs-on: ubuntu-24.04
     permissions: {contents: write}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with: {persist-credentials: false}
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with: {go-version-file: go.mod}
       - run: make packages VERSION="${GITHUB_REF_NAME#v}"
       - name: Podpis

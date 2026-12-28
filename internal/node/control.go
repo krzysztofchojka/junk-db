@@ -151,6 +151,13 @@ func (n *Node) do(q Req) (string, error) {
 		return "", n.dropUser(q.Name)
 	case "site":
 		return "", n.setSite(q.Name)
+	case "access-off":
+		for _, a := range n.fsm.Get().Access {
+			if a.DB == q.Name && (a.ID == q.Node || a.Name == q.Node) {
+				return "", n.apply(state.Cmd{Op: "access", Access: &state.Access{ID: a.ID}})
+			}
+		}
+		return "", errors.New("nie ma takiego klucza")
 	case "public":
 		return "", n.setPublic(q)
 	case "public-off":

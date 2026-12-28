@@ -33,6 +33,7 @@ const usage = `junk-db KATALOG POLECENIE
   create [-engine mariadb] [-port P] [-fast] BAZA SERWER[,SERWER…]        pierwszy będzie główny
   url    BAZA                                           adresy: główny i odczyt
   access BAZA NAZWA                                     klucz dla aplikacji spoza sieci (przez 443)
+  access-off BAZA NAZWA                                 usuwa klucz i zrywa jego połączenia
   public BAZA SERWER PORT ADRES[:PORT] SKĄD[,SKĄD…]     wystawia bazę w internecie z wymuszonym TLS;
                                                         SKĄD to adresy IP lub sieci, 0.0.0.0/0 = wszyscy
   public-off BAZA SERWER
@@ -229,7 +230,7 @@ func cmd(dir, name string, args []string) error {
 			}
 			return ask(node.Req{Cmd: name, Name: args[0], Node: args[1], Port: p, Host: args[3], Allow: strings.Split(args[4], ",")})
 		}
-	case "public-off":
+	case "public-off", "access-off":
 		if len(args) == 2 {
 			return ask(node.Req{Cmd: name, Name: args[0], Node: args[1]})
 		}
