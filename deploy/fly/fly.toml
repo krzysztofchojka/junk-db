@@ -1,0 +1,25 @@
+# Świadek junk-db na Fly.io: jedna najmniejsza maszyna, nic nie wystawia do internetu.
+#   fly apps create NAZWA
+#   fly secrets set -a NAZWA --stage JDB_INVITE=…      (junk-db … invite witness, ważne godzinę)
+#   fly deploy . -a NAZWA -c deploy/fly/fly.toml --ha=false --build-arg VERSION=0.5.6
+#   fly secrets unset -a NAZWA JDB_INVITE              (po dołączeniu)
+primary_region = "fra"
+kill_timeout = "60s"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  JDB_NAME = "fly1"
+
+[[mounts]]
+  source = "data"
+  destination = "/data"
+  initial_size = "1gb"
+
+[[restart]]
+  policy = "always"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

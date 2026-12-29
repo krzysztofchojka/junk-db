@@ -100,6 +100,8 @@ Następne dodasz w panelu: Serwery → Dodaj serwer poda gotowe polecenie. Skryp
 
 Bez `-addr` serwer jest traktowany jak za NAT-em i sam łączy się z pozostałymi. Dla świadka dodaj `JDB_WITNESS=1` przed `sh`.
 
+Świadek może też działać w kontenerze bez systemd (ok. 25 MB pamięci, trwały dysk w `/data`), np. na Fly.io: polecenia są w `deploy/fly/fly.toml`. Aktualizuje się z panelu jak pozostałe.
+
 ```sh
 alias jdb='sudo -u junkdb junk-db /var/lib/junk-db'
 jdb create sklep wawa,dom         # porty 15432 (zapis) i 15433 (odczyt z najbliższej kopii)
