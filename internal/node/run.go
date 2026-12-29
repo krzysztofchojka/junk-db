@@ -805,6 +805,7 @@ func (r *run) asReplica(ctx context.Context, d state.DB) error {
 		if err := r.pg.Start(ctx, ""); err != nil {
 			return err
 		}
+		r.idle = time.Time{} // świeży start; dawny pomiar kazałby od razu pobierać drugi raz
 	}
 	s, err := r.pg.Status(ctx)
 	if err != nil {
@@ -1006,7 +1007,7 @@ func (r *run) fetch() (io.ReadCloser, error) {
 	if !ok {
 		return nil, errors.New("nie znam tej bazy")
 	}
-	c, err := r.n.mesh.Dial(d.Primary, mesh.Header{Kind: "clone", Arg: r.name})
+	c, err := r.n.mesh.DialBulk(d.Primary, mesh.Header{Kind: "clone", Arg: r.name})
 	if err != nil {
 		return nil, err
 	}

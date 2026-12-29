@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -33,9 +34,10 @@ import (
 )
 
 const (
-	alpn = "junk-db/1"
-	Path = "/-/cluster"
-	kNew = "join" // jedyny rodzaj strumienia dozwolony dla obcych
+	alpn  = "junk-db/1"
+	Path  = "/-/cluster"
+	kNew  = "join" // jedyny rodzaj strumienia dozwolony dla obcych
+	kBulk = "bulk" // to połączenie służy tylko do przesłania czegoś dużego
 )
 
 // Peer: ID to skrót klucza, więc nie da się podszyć pod cudze ID.
@@ -167,6 +169,13 @@ func (m *Mesh) sessions(id string) []*yamux.Session {
 	return append([]*yamux.Session(nil), l...)
 }
 
+// forget: tym połączeniem nie otwieramy już zwykłych strumieni.
+func (m *Mesh) forget(id string, s *yamux.Session) {
+	m.mu.Lock()
+	m.sess[id] = slices.DeleteFunc(slices.Clone(m.sess[id]), func(x *yamux.Session) bool { return x == s })
+	m.mu.Unlock()
+}
+
 // Connected mówi, czy jest bezpośrednie połączenie.
 func (m *Mesh) Connected(id string) bool { return len(m.sessions(id)) > 0 }
 
@@ -184,11 +193,12 @@ func (m *Mesh) serve(id string, s *yamux.Session) {
 		if err != nil {
 			return
 		}
-		go m.stream(id, c, false)
+		go m.stream(id, c, s)
 	}
 }
 
-func (m *Mesh) stream(from string, c net.Conn, relayed bool) {
+// stream: via to połączenie, którym strumień przyszedł wprost; nil = przez inny serwer.
+func (m *Mesh) stream(from string, c net.Conn, via *yamux.Session) {
 	c.SetDeadline(time.Now().Add(15 * time.Second))
 	h, err := readHeader(c)
 	if err != nil || (h.Kind != kNew && !m.known(from)) {
@@ -196,7 +206,7 @@ func (m *Mesh) stream(from string, c net.Conn, relayed bool) {
 		return
 	}
 	switch {
-	case h.Kind == "relay" && !relayed: // prośba o przekazanie do h.Arg
+	case h.Kind == "relay" && via != nil: // prośba o przekazanie do h.Arg
 		t, err := m.open(h.Arg, Header{Kind: "relayed"})
 		if err != nil || !m.known(h.Arg) {
 			c.Close()
@@ -204,13 +214,17 @@ func (m *Mesh) stream(from string, c net.Conn, relayed bool) {
 		}
 		c.SetDeadline(time.Time{})
 		Pipe(c, t)
-	case h.Kind == "relayed" && !relayed: // ktoś łączy się z nami przez from
+	case h.Kind == "relayed" && via != nil: // ktoś łączy się z nami przez from
 		t, id, err := m.tlsServer(c)
 		if err != nil {
 			c.Close()
 			return
 		}
-		m.stream(id, t, true)
+		m.stream(id, t, nil)
+	case h.Kind == kBulk && via != nil:
+		m.forget(from, via)
+		c.Write([]byte{'\n'})
+		c.Close()
 	default:
 		c.SetDeadline(time.Time{})
 		m.Handle(from, h, c)
@@ -286,6 +300,54 @@ func (m *Mesh) Dial(id string, h Header) (net.Conn, error) {
 	}
 	return nil, fmt.Errorf("serwer %.8s nieosiągalny: %w", id, err)
 }
+
+// DialBulk otwiera strumień w osobnym połączeniu, żeby kopiowanie całej bazy nie
+// zatykało tunelu, którym idą zapytania i głosy sieci. Gdy się nie da, zwykły Dial.
+func (m *Mesh) DialBulk(id string, h Header) (net.Conn, error) {
+	for _, p := range m.Peers() {
+		if p.ID != id || p.ID == m.ID || p.Addr == "" {
+			continue
+		}
+		s, err := m.connect(context.Background(), p.Addr, id)
+		if err != nil {
+			break
+		}
+		if c, err := bulk(s, h); err == nil {
+			go m.serve(id, s) // druga strona mogła zdążyć otworzyć tu swój strumień
+			return only{c, s}, nil
+		}
+		s.Close()
+	}
+	return m.Dial(id, h)
+}
+
+func bulk(s *yamux.Session, h Header) (net.Conn, error) {
+	c, err := s.OpenStream()
+	if err != nil {
+		return nil, err
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := writeHeader(c, Header{Kind: kBulk}); err != nil {
+		return nil, err
+	}
+	if _, err := io.ReadFull(c, make([]byte, 1)); err != nil { // starsza wersja zamyka bez odpowiedzi
+		return nil, err
+	}
+	d, err := s.OpenStream()
+	if err != nil {
+		return nil, err
+	}
+	return d, writeHeader(d, h)
+}
+
+// only: strumień, z którym kończy się całe połączenie.
+type only struct {
+	net.Conn
+	s *yamux.Session
+}
+
+func (o only) Close() error { o.Conn.Close(); return o.s.Close() }
 
 // Run utrzymuje połączenia ze wszystkimi serwerami, które mają adres.
 func (m *Mesh) Run(ctx context.Context) {

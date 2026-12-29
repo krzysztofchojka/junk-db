@@ -1,5 +1,5 @@
 GO ?= $(shell command -v go || echo $(HOME)/sdk/go/bin/go)
-VERSION ?= 0.5.2-dev
+VERSION ?= 0.5.3-dev
 .PHONY: release packages test
 release:
 	for a in amd64 arm64; do CGO_ENABLED=0 GOARCH=$$a $(GO) build -trimpath -ldflags '-s -w -X main.version=$(VERSION)' -o dist/junk-db-linux-$$a . || exit 1; done
