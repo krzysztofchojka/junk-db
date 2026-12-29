@@ -327,6 +327,15 @@ func (m *Mongo) Stop(mode string) error {
 	return nil
 }
 
+func (m *Mongo) Ping(ctx context.Context) error {
+	return m.cmd(ctx, 2*time.Second, nil, bson.D{{Key: "ping", Value: 1}})
+}
+
+func (m *Mongo) Kill() error {
+	defer m.unlink()
+	return engine.Kill(func() bool { return m.pid() != 0 }, m.pid())
+}
+
 // --- ustawienia zespołu ---
 
 type peer struct {

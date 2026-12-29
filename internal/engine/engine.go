@@ -3,8 +3,27 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"io"
+	"syscall"
+	"time"
 )
+
+// Kill wysyła SIGKILL i czeka, aż alive powie, że procesu nie ma. Proces stojący na
+// zepsutym dysku może zniknąć później, ale swojego kodu już nie wykona.
+func Kill(alive func() bool, pids ...int) error {
+	for _, p := range pids {
+		if p > 1 {
+			syscall.Kill(p, syscall.SIGKILL)
+		}
+	}
+	for end := time.Now().Add(4 * time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
+		if !alive() {
+			return nil
+		}
+	}
+	return errors.New("zabity silnik jeszcze nie zniknął")
+}
 
 type Secret struct {
 	Super string `json:"super"`
@@ -40,6 +59,10 @@ type Engine interface {
 	// Start: sync to kopia, na którą główny ma czekać od pierwszego zapisu.
 	Start(ctx context.Context, sync string) error
 	Stop(mode string) error
+	// Ping: czy silnik w ogóle odpowiada. Odmowa to też odpowiedź.
+	Ping(ctx context.Context) error
+	// Kill zabija proces, który nie reaguje na nic innego, i nie czeka na niego dłużej niż parę sekund.
+	Kill() error
 	Promote(ctx context.Context) error
 	Clone(ctx context.Context) error
 	Rewind(ctx context.Context) error

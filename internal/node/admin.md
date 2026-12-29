@@ -38,6 +38,7 @@ get=https://github.com/krzysztofchojka/junk-db/releases/latest/download/get.sh
 | Sytuacja | Co robi sieć | Co robisz Ty |
 |---|---|---|
 | Serwer padł, ale wróci | bazy przechodzą na inny serwer, a po powrocie kopia sama się uzupełnia | nic |
+| Baza zawisła, ale serwer działa | po ok. 12 s zatrzymuje ją i przechodzi na pełną kopię, a dawny główny sam się uzupełnia | sprawdź `journalctl -u junk-db`: częste zawieszenia to zwykle chory dysk albo brak pamięci |
 | Jeden serwer przepadł na zawsze | działa dalej | [wymień serwer](#wymiana-jednego-serwera) |
 | Przepadła większość, został co najmniej jeden serwer z danymi | zapisy stoją | [zostaw sieć na ostatnim](#został-tylko-jeden-serwer) |
 | Baza straciła jednocześnie główny i pełną kopię | ta baza stoi, inne działają | [odtwórz bazę](#odtworzenie-jednej-bazy) |

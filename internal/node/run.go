@@ -39,6 +39,8 @@ type run struct {
 	open  atomic.Bool // główny z ważnymi ustawieniami: wolno przyjmować połączenia
 	read  atomic.Bool // świeża kopia do odczytu
 	up    atomic.Bool // proces silnika działa
+	watch atomic.Bool // silnik powinien odpowiadać, pilnuje tego watchdog
+	hung  atomic.Bool // silnik zawisł; następny krok zabija go i oddaje bazę
 	conns sync.Map    // połączenia do lokalnego głównego, do zerwania przy utracie dzierżawy
 
 	mu       sync.Mutex
@@ -52,6 +54,7 @@ type run struct {
 	saving   sync.Mutex // trwa kopia zapasowa
 	busy     sync.Mutex // trzyma je krok w toku
 	changed  time.Time  // ostatnia własna zmiana stanu; pod busy
+	cancel   func()     // przerywa zapytania kroku w toku
 	lis      []net.Listener
 }
 
@@ -138,6 +141,7 @@ func (n *Node) sync() {
 		n.runs[name] = r
 		go r.loop()
 		go r.guard()
+		go r.watchdog()
 	}
 }
 
@@ -182,6 +186,86 @@ func (r *run) guard() {
 	}
 }
 
+const (
+	pingWait  = 2 * time.Second // tyle silnik ma na odpowiedź
+	hangs     = 5               // tyle ciszy pod rząd i bazę przejmuje pełna kopia (ok. 12 s)
+	hangsHard = 15              // a tyle, gdy nie ma jej kto przejąć: ponowny start (ok. 40 s)
+)
+
+// watchdog wykrywa silnik, który działa, ale nie odpowiada. Dzierżawa tego nie
+// widzi, bo sam serwer jest zdrowy. Liczymy kolejne próby, a nie czas: po
+// uśpieniu całej maszyny silnik dostaje nową szansę.
+func (r *run) watchdog() {
+	silent := 0
+	for {
+		time.Sleep(pingWait / 4)
+		r.mu.Lock()
+		end := r.stopping
+		r.mu.Unlock()
+		if end {
+			return
+		}
+		if !r.watch.Load() || r.hung.Load() {
+			silent = 0
+			continue
+		}
+		ctx, stop := context.WithTimeout(context.Background(), pingWait)
+		at := time.Now()
+		err := r.pg.Ping(ctx)
+		stop()
+		// Szybki błąd to też odpowiedź, a martwym procesem zajmuje się step.
+		if err == nil || time.Since(at) < pingWait*9/10 || !r.pg.Running() {
+			silent = 0
+			continue
+		}
+		if silent++; silent < hangs || !r.watch.Load() {
+			continue
+		}
+		d, _ := r.db()
+		if silent < hangsHard && (d.Primary != r.n.mesh.ID || !r.standing(d.Sync)) {
+			continue
+		}
+		log.Printf("%s: silnik nie odpowiada (%d prób), zatrzymuję go", r.name, silent)
+		r.hung.Store(true)
+		r.fence()
+		r.mu.Lock()
+		if r.cancel != nil {
+			r.cancel()
+		}
+		r.mu.Unlock()
+	}
+}
+
+// standing: kopia, która odzywa się do lidera i może przejąć bazę. Nie musi już
+// odbierać zmian, bo główny właśnie zamilkł.
+func (r *run) standing(id string) bool {
+	if id == "" {
+		return false
+	}
+	s, _, ok := r.heard(id)
+	return ok && s.Running && !s.Primary
+}
+
+// unhang zabija zawieszony silnik i dopiero potem oddaje bazę pełnej kopii, więc
+// nigdy nie ma dwóch głównych. Bez takiej kopii silnik po prostu wstaje od nowa.
+func (r *run) unhang(d state.DB) error {
+	r.fence()
+	r.read.Store(false)
+	r.note(false, false, engine.Status{})
+	err := r.pg.Kill()
+	if d.Primary == r.n.mesh.ID && r.standing(d.Sync) {
+		log.Printf("%s: silnik zawisł, oddaję bazę kopii %.8s", r.name, d.Sync)
+		d.Primary, d.Sync, d.Cand, d.Move = d.Sync, "", "", ""
+		if e := r.put(d); e != nil {
+			return errors.Join(err, e)
+		}
+	} else if err != nil {
+		return err
+	}
+	r.hung.Store(false)
+	return err
+}
+
 // fence odcina aplikacje natychmiast, zanim silnik zdąży się zatrzymać.
 func (r *run) fence() {
 	r.open.Store(false)
@@ -200,14 +284,23 @@ func (r *run) shutdown() {
 	r.open.Store(false)
 	if r.pg.HasData() && r.pg.Running() {
 		if err := r.pg.Stop("fast"); err != nil {
-			r.pg.Stop("immediate")
+			r.cut()
 		}
 	}
 	r.fence()
 }
 
+// cut zatrzymuje silnik natychmiast, także taki, który nie słucha poleceń.
+func (r *run) cut() error {
+	if err := r.pg.Stop("immediate"); err == nil {
+		return nil
+	}
+	return r.pg.Kill()
+}
+
 func (r *run) note(up, primary bool, s engine.Status) {
 	r.up.Store(up)
+	r.watch.Store(up)
 	r.mu.Lock()
 	r.st.Running, r.st.Primary, r.st.LSN, r.st.Recv, r.st.Semi = up, primary, s.LSN, s.Receiving, s.Semi
 	r.mu.Unlock()
@@ -236,7 +329,14 @@ func (r *run) step() error {
 	if !slices.Contains(d.Members, me) {
 		return r.leave()
 	}
-	ctx := context.Background()
+	if r.hung.Load() && r.n.leased() {
+		return r.unhang(d)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	r.mu.Lock()
+	r.cancel = stop
+	r.mu.Unlock()
 	if d.Primary == me {
 		return r.asPrimary(ctx, d)
 	}
@@ -316,7 +416,7 @@ func (r *run) asPrimary(ctx context.Context, d state.DB) error {
 		if r.pg.HasData() && !r.pg.IsStandby() && r.pg.Running() {
 			log.Printf("%s: brak większości serwerów, zatrzymuję zapis", r.name)
 			r.note(false, false, engine.Status{})
-			return r.pg.Stop("immediate")
+			return r.cut()
 		}
 		return nil
 	}
@@ -347,6 +447,7 @@ func (r *run) asPrimary(ctx context.Context, d state.DB) error {
 	r.fails = 0
 	s, err := r.pg.Status(ctx)
 	if err != nil {
+		r.watch.Store(true) // wstał, więc ma odpowiadać
 		return err
 	}
 	if s.Standby {
@@ -515,6 +616,7 @@ func (r *run) drainMongo(m *mongo.Mongo, to string) error {
 		}
 		for _, x := range s.Replicas {
 			if x.Name == to && x.Streaming && x.Lag == 0 {
+				r.watch.Store(false)
 				if err := m.Stop("fast"); err != nil {
 					return err
 				}
@@ -525,18 +627,26 @@ func (r *run) drainMongo(m *mongo.Mongo, to string) error {
 	return errors.New("przełączenie odłożone: kopia nie nadąża")
 }
 
-// peer: co lider ostatnio wiedział o kopii; ok tylko dla świeżych wiadomości.
+// peer: kopia, która odzywa się i na bieżąco odbiera zmiany.
 func (r *run) peer(id string) (DBStat, bool) {
+	s, seen, ok := r.heard(id)
+	if !seen {
+		return DBStat{}, false
+	}
+	return s, ok && s.Running && !s.Primary && s.Recv
+}
+
+// heard: co lider ostatnio wiedział o kopii. ok tylko dla świeżych wiadomości.
+func (r *run) heard(id string) (s DBStat, seen, ok bool) {
 	r.n.mu.Lock()
 	defer r.n.mu.Unlock()
 	x, ok := r.n.others[id]
 	if !ok || !time.Now().Before(r.n.lease) {
-		return DBStat{}, false
+		return DBStat{}, false, false
 	}
 	// Wiek liczymy zegarem lidera, względem naszego własnego wpisu.
 	age := r.n.others[r.n.mesh.ID].Seen.Sub(x.Seen)
-	s := x.DBs[r.name]
-	return s, age < 4*time.Second && s.Running && !s.Primary && s.Recv
+	return x.DBs[r.name], true, age < 4*time.Second
 }
 
 // keepSemi: to samo co keepSync, ale w MariaDB główny nie wybiera, kto
@@ -622,6 +732,7 @@ func (r *run) drain(m *maria.Maria, to string) error {
 			break
 		}
 		if x, ok := r.peer(to); ok && x.LSN >= s.LSN {
+			r.watch.Store(false)
 			if err := m.Stop("fast"); err != nil {
 				return err
 			}
@@ -649,6 +760,7 @@ func (r *run) move(d state.DB) error {
 			return err
 		}
 	}
+	r.watch.Store(false)
 	if err := r.pg.Stop("fast"); err != nil {
 		return err
 	}
@@ -665,7 +777,7 @@ func (r *run) asReplica(ctx context.Context, d state.DB) error {
 		r.read.Store(false)
 		r.note(false, false, engine.Status{})
 		if r.pg.Running() {
-			if err := r.pg.Stop("immediate"); err != nil {
+			if err := r.cut(); err != nil {
 				return err
 			}
 		}
@@ -696,6 +808,7 @@ func (r *run) asReplica(ctx context.Context, d state.DB) error {
 	}
 	s, err := r.pg.Status(ctx)
 	if err != nil {
+		r.watch.Store(true)
 		return err
 	}
 	r.note(true, !s.Standby, s)

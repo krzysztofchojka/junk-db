@@ -290,6 +290,15 @@ func (m *Maria) Stop(mode string) error {
 	return errors.New("mariadbd nie chce się zatrzymać")
 }
 
+func (m *Maria) Ping(ctx context.Context) error {
+	return m.with(ctx, func(c *sql.Conn) error {
+		var x int
+		return c.QueryRowContext(ctx, "select 1").Scan(&x)
+	})
+}
+
+func (m *Maria) Kill() error { return engine.Kill(m.Running, m.pid()) }
+
 // Promote najpierw wykonuje wszystko, co kopia już odebrała i potwierdziła.
 func (m *Maria) Promote(ctx context.Context) error {
 	return m.with(ctx, func(c *sql.Conn) error {

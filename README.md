@@ -10,6 +10,7 @@
 
 - Każda baza ma jeden serwer **główny** i kopie na żywo. Zapis jest potwierdzany, gdy ma go też pełna kopia. Gdy żadna kopia nie działa, główny pracuje sam, a sieć to zapamiętuje.
 - Serwery **głosują**. Do automatycznego przełączania trzeba trzech; trzeci może być świadkiem bez danych i bez haseł, także za NAT-em.
+- Silnik, który **zawisł**, ale nie padł, junk-db zabija po ok. 12 s ciszy i oddaje bazę pełnej kopii. Gdy nie ma kto przejąć, uruchamia go od nowa po ok. 40 s.
 - Główny odcięty od większości przestaje przyjmować zapisy, więc nie powstaną dwie wersje bazy.
 - Serwery łączą się tunelem HTTP z wzajemnym TLS 1.3 i przypiętymi kluczami. Przechodzi przez nginx na 443 i działa na dowolnym porcie. Serwery bez wspólnego połączenia rozmawiają przez trzeci, który widzi tylko szyfrogram.
 - Silniki leżą w `/opt/junk-db` i słuchają tylko na prywatnych gniazdach. Baz z systemu junk-db nie rusza.
@@ -140,4 +141,4 @@ Wymiana jednego serwera, praca na ostatnim ocalałym i odbudowa całej sieci z k
 
 ## Testy
 
-`sudo dist/install.sh engine`, a potem `test/many.sh mariadb:Power postgres:Quorum mongodb:Freeze` (scenariusze: Power, Freeze, Quorum, Rescue; potrzebny `chaos.test` obok) uruchamia sieci po trzy serwery, wyrywa im wtyczki i sprawdza, czy nie zginął żaden potwierdzony zapis. `test/access.sh` sprawdza dostęp z zewnątrz, a `test/update.sh` aktualizacje (instaluje junk-db, więc tylko na jednorazowej maszynie).
+`sudo dist/install.sh engine`, a potem `test/many.sh mariadb:Power postgres:Quorum mongodb:Freeze` (scenariusze: Power, Freeze, Hang, Quorum, Rescue; potrzebny `chaos.test` obok) uruchamia sieci po trzy serwery, wyrywa im wtyczki i sprawdza, czy nie zginął żaden potwierdzony zapis. `test/access.sh` sprawdza dostęp z zewnątrz, a `test/update.sh` aktualizacje (instaluje junk-db, więc tylko na jednorazowej maszynie).

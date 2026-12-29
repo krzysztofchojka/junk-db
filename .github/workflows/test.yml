@@ -19,7 +19,7 @@ jobs:
       - run: go vet ./... && go test ./...
       - run: make release && sudo dist/install.sh engine
       - run: CGO_ENABLED=0 go test -c -o dist/chaos.test ./internal/node && cp test/many.sh dist/
-      - run: dist/many.sh ${{ matrix.engine }}:Power ${{ matrix.engine }}:Freeze ${{ matrix.engine }}:Quorum ${{ matrix.engine }}:Rescue
+      - run: dist/many.sh ${{ matrix.engine }}:Power ${{ matrix.engine }}:Freeze ${{ matrix.engine }}:Hang ${{ matrix.engine }}:Quorum ${{ matrix.engine }}:Rescue
       - if: failure()
         run: tail -n 150 dist/l*.log
   instalacja:

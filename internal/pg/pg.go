@@ -3,6 +3,10 @@
 package pg
 
 import (
+	"bytes"
+	"slices"
+	"strconv"
+
 	"context"
 	"errors"
 	"fmt"
@@ -159,6 +163,37 @@ func (p *PG) Start(ctx context.Context, sync string) error {
 // Stop: fast czeka, aż kopie dostaną wszystko; immediate ucina od razu.
 func (p *PG) Stop(mode string) error {
 	return p.run(context.Background(), "pg_ctl", "stop", "-D", p.data(), "-m", mode, "-w", "-t", "30")
+}
+
+func (p *PG) Ping(ctx context.Context) error {
+	return p.with(ctx, "postgres", func(c *pgx.Conn) error { return c.Ping(ctx) })
+}
+
+// Kill: razem z procesami połączeń, bo dopóki żyją, PostgreSQL nie wstanie ponownie.
+func (p *PG) Kill() error {
+	b, _ := os.ReadFile(filepath.Join(p.data(), "postmaster.pid"))
+	top, _ := strconv.Atoi(strings.SplitN(string(b), "\n", 2)[0])
+	// Numer mógł już trafić do innego programu.
+	if d, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", top)); top <= 1 || err != nil || d != p.data() {
+		return nil
+	}
+	all := []int{top}
+	l, _ := filepath.Glob("/proc/[0-9]*/stat")
+	for _, f := range l {
+		b, _ := os.ReadFile(f)
+		// „numer (nazwa) stan rodzic …”; nazwa może mieć w sobie nawias
+		if x := strings.Fields(string(b[bytes.LastIndexByte(b, ')')+1:])); len(x) > 1 && x[1] == strconv.Itoa(top) {
+			i, _ := strconv.Atoi(filepath.Base(filepath.Dir(f)))
+			all = append(all, i)
+		}
+	}
+	alive := func() bool {
+		return slices.ContainsFunc(all, func(i int) bool {
+			d, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", i))
+			return err == nil && d == p.data()
+		})
+	}
+	return engine.Kill(alive, all...)
 }
 
 func (p *PG) Promote(ctx context.Context) error {

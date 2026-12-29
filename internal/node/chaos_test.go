@@ -258,6 +258,7 @@ func (w *writer) run(ctx context.Context, addr string, base int) {
 func TestChaosPower(t *testing.T)  { t.Parallel(); chaos(t, "power") }
 func TestChaosFreeze(t *testing.T) { t.Parallel(); chaos(t, "freeze") }
 func TestChaosQuorum(t *testing.T) { t.Parallel(); chaos(t, "quorum") }
+func TestChaosHang(t *testing.T)   { t.Parallel(); chaos(t, "hang") }
 func TestChaosRescue(t *testing.T) { t.Parallel(); chaos(t, "rescue") }
 
 var build sync.Once
@@ -474,6 +475,60 @@ func chaos(t *testing.T, part string) {
 				t.Errorf("dawny główny wstał jeszcze raz (%d)", n)
 			}
 		})
+	case "hang": // silnik żyje, ale nie odpowiada; serwer wokół niego jest zdrowy
+		stuck := func(p *proc) { // razem z procesami połączeń PostgreSQL
+			top := p.postmaster()
+			l, _ := filepath.Glob("/proc/[0-9]*/stat")
+			for _, f := range l {
+				b, _ := os.ReadFile(f)
+				if x := strings.Fields(string(b[bytes.LastIndexByte(b, ')')+1:])); len(x) > 1 && x[1] == strconv.Itoa(top) {
+					i, _ := strconv.Atoi(filepath.Base(filepath.Dir(f)))
+					syscall.Kill(i, syscall.SIGSTOP)
+				}
+			}
+			syscall.Kill(top, syscall.SIGSTOP)
+		}
+		old := 0
+		for _, what := range []string{"zawieszony silnik", "drugi zawieszony silnik"} {
+			moves(what, func(p *proc) { old = p.postmaster(); stuck(p) }, func(p *proc) {
+				wait(t, "zawieszony proces zabity", 20*time.Second, func() bool { return p.postmaster() != old })
+				at := time.Now()
+				wait(t, "dawny główny znów pełną kopią", 90*time.Second, fullAny)
+				t.Logf("dawny główny znów pełną kopią po %v", time.Since(at).Round(100*time.Millisecond))
+			})
+		}
+		// Krótkie zacięcie nie może niczego przełączać ani zabijać.
+		time.Sleep(time.Second)
+		p := primary()
+		old = p.postmaster()
+		syscall.Kill(old, syscall.SIGSTOP)
+		time.Sleep(6 * time.Second)
+		syscall.Kill(old, syscall.SIGCONT)
+		time.Sleep(3 * time.Second)
+		if primary() != p || p.postmaster() != old {
+			t.Errorf("krótkie zacięcie przełączyło bazę")
+		}
+		// Nie ma kto przejąć: silnik ma wstać od nowa u siebie.
+		wait(t, "pełna kopia przed zawieszeniem samotnego", 90*time.Second, fullAny)
+		o, _ := other(p)
+		_, wr := other(o)
+		o.kill()
+		wait(t, "praca bez kopii", 40*time.Second, func() bool {
+			_, l, _ := wr.stat()
+			return p.status().State.DBs["app"].Sync == "" && time.Since(l) < time.Second
+		})
+		old = p.postmaster()
+		wr.reset()
+		stuck(p)
+		wait(t, "ponowny start samotnego silnika", 90*time.Second, func() bool {
+			_, l, _ := wr.stat()
+			i := p.postmaster()
+			return i > 0 && i != old && time.Since(l) < time.Second
+		})
+		_, _, gap := wr.stat()
+		t.Logf("samotny zawieszony silnik: przerwa w zapisie %v", gap.Round(100*time.Millisecond))
+		o.start()
+		wait(t, "powrót kopii", 60*time.Second, fullAny)
 	case "quorum":
 		wait(t, "pełna kopia", 90*time.Second, fullAny)
 		p := primary()
