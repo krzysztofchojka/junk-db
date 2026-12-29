@@ -54,6 +54,7 @@ type Header struct {
 }
 
 type Mesh struct {
+	rtt    rtts
 	ID     string
 	cert   tls.Certificate
 	Peers  func() []Peer
@@ -351,6 +352,7 @@ func (o only) Close() error { o.Conn.Close(); return o.s.Close() }
 
 // Run utrzymuje połączenia ze wszystkimi serwerami, które mają adres.
 func (m *Mesh) Run(ctx context.Context) {
+	go m.measure(ctx)
 	busy := map[string]bool{}
 	var mu sync.Mutex
 	for ctx.Err() == nil {

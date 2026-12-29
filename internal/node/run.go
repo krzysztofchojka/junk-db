@@ -48,6 +48,8 @@ type run struct {
 	fails    int
 	lost     time.Time // od kiedy kopia synchroniczna nie odpowiada
 	target   int64     // zmiana, którą kandydat na pełną kopię musi mieć
+	near     time.Time // od kiedy działa kopia bliższa niż pełna
+	swapped  time.Time // ostatnia zmiana pełnej kopii na bliższą
 	idle     time.Time // od kiedy ta kopia nic nie dostaje
 	stopping bool
 	gone     bool       // baza usunięta, trwa sprzątanie; pod n.mu
@@ -501,6 +503,14 @@ func (r *run) keepSync(ctx context.Context, d state.DB, s engine.Status) error {
 		}
 		return engine.Replica{}, false
 	}
+	ready := func(lag int64) (l []copyOf) {
+		for _, x := range s.Replicas {
+			if x.Streaming && x.Lag < lag && slices.Contains(d.Members, x.Name) {
+				l = append(l, copyOf{x.Name, r.n.mesh.RTT(x.Name), x.Lag})
+			}
+		}
+		return
+	}
 	alone := func() error {
 		d.Sync = ""
 		if err := r.put(d); err != nil { // nowy Rev unieważnia też zgłoszenia w drodze
@@ -520,6 +530,9 @@ func (r *run) keepSync(ctx context.Context, d state.DB, s engine.Status) error {
 		}
 		if _, ok := find(d.Sync); ok {
 			r.lost = time.Time{}
+			if r.comeBack(d, ready(1<<20)) {
+				return alone()
+			}
 			return nil
 		}
 		if r.lost.IsZero() {
@@ -561,14 +574,8 @@ func (r *run) keepSync(ctx context.Context, d state.DB, s engine.Status) error {
 		}
 		return nil
 	}
-	best := engine.Replica{Lag: 16 << 20}
-	for _, x := range s.Replicas {
-		if x.Streaming && x.Lag < best.Lag && slices.Contains(d.Members, x.Name) {
-			best = x
-		}
-	}
-	if best.Name != "" {
-		return r.pg.SetSync(ctx, best.Name)
+	if x := nearest(ready(16 << 20)); x.id != "" {
+		return r.pg.SetSync(ctx, x.id)
 	}
 	return nil
 }
@@ -666,6 +673,14 @@ func (r *run) keepSemi(ctx context.Context, d state.DB, s engine.Status) error {
 		}
 		return nil
 	}
+	ready := func(lag int64) (l []copyOf) {
+		for _, m := range d.Members {
+			if x, ok := r.peer(m); ok && s.LSN-x.LSN < lag {
+				l = append(l, copyOf{m, r.n.mesh.RTT(m), s.LSN - x.LSN})
+			}
+		}
+		return
+	}
 	id := d.Sync
 	if id == "" {
 		id = d.Cand
@@ -674,13 +689,8 @@ func (r *run) keepSemi(ctx context.Context, d state.DB, s engine.Status) error {
 		if s.Semi {
 			return alone()
 		}
-		best := int64(-1)
-		for _, m := range d.Members {
-			if x, ok := r.peer(m); ok && x.LSN > best && s.LSN-x.LSN < 10000 {
-				d.Cand, best = m, x.LSN
-			}
-		}
-		if d.Cand != "" {
+		if x := nearest(ready(10000)); x.id != "" {
+			d.Cand = x.id
 			return r.put(d)
 		}
 		return nil
@@ -706,6 +716,9 @@ func (r *run) keepSemi(ctx context.Context, d state.DB, s engine.Status) error {
 		return r.pg.SetSync(ctx, id)
 	}
 	if d.Sync != "" {
+		if r.comeBack(d, ready(100)) {
+			return alone()
+		}
 		return nil
 	}
 	if r.target == 0 { // zmierzone już przy włączonym czekaniu

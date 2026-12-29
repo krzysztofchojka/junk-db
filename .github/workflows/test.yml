@@ -22,6 +22,18 @@ jobs:
       - run: dist/many.sh ${{ matrix.engine }}:Power ${{ matrix.engine }}:Freeze ${{ matrix.engine }}:Hang ${{ matrix.engine }}:Quorum ${{ matrix.engine }}:Rescue
       - if: failure()
         run: tail -n 150 dist/l*.log
+  odleglosc:
+    strategy:
+      fail-fast: false
+      matrix: {engine: [postgres, mariadb]}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: {go-version-file: go.mod}
+      - run: make release && sudo dist/install.sh engine
+      - run: sudo test/near.sh ${{ matrix.engine }} dist/junk-db-linux-amd64
   instalacja:
     strategy:
       matrix: {os: [ubuntu-22.04, ubuntu-24.04, ubuntu-24.04-arm]}
@@ -62,7 +74,7 @@ jobs:
       - run: test/update.sh build /tmp/wydania && sudo test/update.sh run /tmp/wydania
   wydanie:
     if: github.ref_type == 'tag'
-    needs: [awarie, instalacja, dostep, aktualizacja]
+    needs: [awarie, odleglosc, instalacja, dostep, aktualizacja]
     runs-on: ubuntu-24.04
     permissions: {contents: write}
     steps:

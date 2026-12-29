@@ -78,6 +78,8 @@ Port wymaga TLS 1.2 lub nowszego, wpuszcza tylko z podanych adresów i tylko uż
 
 Aplikacja w każdym regionie łączy się ze swoim `127.0.0.1` (serwer w sieci) albo z najszybszym serwerem (`junk-db-connect`). Port odczytu odpowiada z lokalnej kopii, więc szybko. Zapis zawsze idzie do jednego serwera głównego, a w trybie bezpiecznym czeka jeszcze na drugą kopię. Dlatego główny i pełną kopię trzymaj blisko siebie i blisko miejsca, gdzie zapisów jest najwięcej, a dalsze regiony niech mają kopie do odczytu.
 
+Gdy kopii jest więcej, zapisy potwierdza najbliższa z nich: serwer główny sam mierzy odległość i po minucie wyraźnej różnicy przechodzi na bliższą. Po awarii bliskiej kopii zapisy potwierdza dalsza, więc są bezpieczne, ale wolniejsze, a gdy bliska wróci i nadrobi zaległości, przejmuje potwierdzanie z powrotem.
+
 ## Kosz
 
 Usunięta baza i odjęte kopie leżą jeszcze tydzień w `/var/lib/junk-db/kosz`.
@@ -141,4 +143,4 @@ Wymiana jednego serwera, praca na ostatnim ocalałym i odbudowa całej sieci z k
 
 ## Testy
 
-`sudo dist/install.sh engine`, a potem `test/many.sh mariadb:Power postgres:Quorum mongodb:Freeze` (scenariusze: Power, Freeze, Hang, Quorum, Rescue; potrzebny `chaos.test` obok) uruchamia sieci po trzy serwery, wyrywa im wtyczki i sprawdza, czy nie zginął żaden potwierdzony zapis. `test/access.sh` sprawdza dostęp z zewnątrz, a `test/update.sh` aktualizacje (instaluje junk-db, więc tylko na jednorazowej maszynie).
+`sudo dist/install.sh engine`, a potem `test/many.sh mariadb:Power postgres:Quorum mongodb:Freeze` (scenariusze: Power, Freeze, Hang, Quorum, Rescue; potrzebny `chaos.test` obok) uruchamia sieci po trzy serwery, wyrywa im wtyczki i sprawdza, czy nie zginął żaden potwierdzony zapis. `test/near.sh` sprawdza, czy zapisy potwierdza najbliższa kopia, `test/access.sh` sprawdza dostęp z zewnątrz, a `test/update.sh` aktualizacje (instaluje junk-db, więc tylko na jednorazowej maszynie).
