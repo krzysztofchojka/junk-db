@@ -80,6 +80,8 @@ Aplikacja w każdym regionie łączy się ze swoim `127.0.0.1` (serwer w sieci) 
 
 Gdy kopii jest więcej, zapisy potwierdza najbliższa z nich: serwer główny sam mierzy odległość i po minucie wyraźnej różnicy przechodzi na bliższą. Po awarii bliskiej kopii zapisy potwierdza dalsza, więc są bezpieczne, ale wolniejsze, a gdy bliska wróci i nadrobi zaległości, przejmuje potwierdzanie z powrotem.
 
+**Kopia zapasowa.** Serwer słaby albo daleki może trzymać kopię, która nie potwierdza zapisów i nigdy sama nie przejmie bazy: panel → Bazy → Serwery → „tylko zapasowa” albo `jdb spare sklep hel1` (`jdb spare sklep -` to cofa). Kopia nadal nadąża i obsługuje odczyt, a serwer głosuje. Pamiętaj, że gdy zostaną same kopie zapasowe, baza po awarii głównego czeka na jego powrót.
+
 ## Kosz
 
 Usunięta baza i odjęte kopie leżą jeszcze tydzień w `/var/lib/junk-db/kosz`.

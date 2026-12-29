@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,6 +27,7 @@ type Req struct {
 	Role    string        `json:"role,omitempty"`
 	Node    string        `json:"node,omitempty"`
 	Members []string      `json:"members,omitempty"`
+	Spare   *[]string     `json:"spare,omitempty"`
 	Port    int           `json:"port,omitempty"`
 	Safe    bool          `json:"safe,omitempty"`
 	Host    string        `json:"host,omitempty"`
@@ -122,7 +124,7 @@ func (n *Node) do(q Req) (string, error) {
 		}
 		b, _ := json.Marshal(invite{n.cfg.Addr, n.mesh.ID, sec, q.Role})
 		return "jdb1." + base64.RawURLEncoding.EncodeToString(b), nil
-	case "create", "restore", "members":
+	case "create", "restore", "members", "spare":
 		var ids []string
 		for _, m := range q.Members {
 			id, err := n.find(m)
@@ -132,7 +134,14 @@ func (n *Node) do(q Req) (string, error) {
 			ids = append(ids, id)
 		}
 		if q.Cmd == "members" {
-			return "", n.setMembers(q.Name, ids)
+			var spare []string // brak pola = bez zmian
+			if q.Spare != nil {
+				spare = append([]string{}, *q.Spare...)
+			}
+			return "", n.setMembers(q.Name, ids, spare)
+		}
+		if q.Cmd == "spare" {
+			return "", n.setMembers(q.Name, nil, append([]string{}, ids...))
 		}
 		if q.Cmd == "restore" {
 			return "", n.restoreDB(q.From, q.Name, q.Port, ids)
@@ -238,6 +247,9 @@ func (n *Node) do(q Req) (string, error) {
 			return "", err
 		}
 		return "", n.change(q.Name, func(d *state.DB) error {
+			if slices.Contains(d.Spare, id) {
+				return errors.New("to kopia zapasowa, nie przejmuje bazy; najpierw zdejmij z niej to ustawienie")
+			}
 			if d.Sync != id {
 				return errors.New("ten serwer nie ma teraz kompletnej kopii")
 			}

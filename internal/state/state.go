@@ -25,7 +25,10 @@ type DB struct {
 	Port     int      `json:"port"`      // główny: zapis i świeży odczyt
 	ReadPort int      `json:"read_port"` // szybki odczyt z najbliższej kopii
 	Members  []string `json:"members"`
-	Primary  string   `json:"primary"`
+	// Spare: kopie zapasowe. Nadążają za bazą, ale nie potwierdzają zapisów i nie
+	// przejmują bazy: dla serwerów słabych albo dalekich.
+	Spare   []string `json:"spare,omitempty"`
+	Primary string   `json:"primary"`
 	// Sync to kopia, która ma każdy potwierdzony zapis. Tylko ona może przejąć
 	// bazę w trybie bezpiecznym. Pusta = główny pracuje sam.
 	Sync   string   `json:"sync,omitempty"`
@@ -54,6 +57,16 @@ func (d DB) Folder() string {
 		return d.Name
 	}
 	return d.Name + "." + d.ID
+}
+
+// Confirms: czy kopia na tym serwerze może potwierdzać zapisy i przejąć bazę.
+func (d DB) Confirms(id string) bool {
+	return slices.Contains(d.Members, id) && !slices.Contains(d.Spare, id)
+}
+
+// Alone: poza głównym nie ma kopii, która może potwierdzać zapisy.
+func (d DB) Alone() bool {
+	return !slices.ContainsFunc(d.Members, func(id string) bool { return id != d.Primary && d.Confirms(id) })
 }
 
 func (d DB) User() string {
@@ -133,6 +146,7 @@ func (s *State) Forget(id string) {
 			continue
 		}
 		d.Members = slices.DeleteFunc(slices.Clone(d.Members), gone)
+		d.Spare = slices.DeleteFunc(slices.Clone(d.Spare), gone)
 		d.Public = slices.DeleteFunc(slices.Clone(d.Public), func(p Public) bool { return p.Node == id })
 		if d.Primary == id && d.Sync != "" {
 			d.Primary, d.Sync = d.Sync, ""
@@ -162,7 +176,7 @@ func (f *FSM) Get() State {
 	defer f.mu.RUnlock()
 	s := State{Site: f.s.Site, Update: f.s.Update, Access: maps.Clone(f.s.Access), Users: maps.Clone(f.s.Users), Backup: f.s.Backup, Nodes: maps.Clone(f.s.Nodes), DBs: maps.Clone(f.s.DBs), Tokens: maps.Clone(f.s.Tokens)}
 	for k, d := range s.DBs {
-		d.Members, d.Public = slices.Clone(d.Members), slices.Clone(d.Public)
+		d.Members, d.Spare, d.Public = slices.Clone(d.Members), slices.Clone(d.Spare), slices.Clone(d.Public)
 		s.DBs[k] = d
 	}
 	return s

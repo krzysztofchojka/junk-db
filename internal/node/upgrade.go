@@ -96,7 +96,7 @@ func (n *Node) upgradeStep(s state.State) {
 		}
 	}
 	for _, d := range s.DBs {
-		if d.Move != "" || !seen[d.Primary].DBs[d.Name].Primary || d.Safe && len(d.Members) > 1 && d.Sync == "" {
+		if d.Move != "" || !seen[d.Primary].DBs[d.Name].Primary || d.Safe && !d.Alone() && d.Sync == "" {
 			wait = "baza " + d.Name + " nie ma pełnej kopii"
 		}
 	}

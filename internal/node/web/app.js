@@ -80,6 +80,7 @@ const alive = n => S.quorum && n.age >= 0 && n.age < 10;
 const engines = {postgres: 'PostgreSQL', mariadb: 'MariaDB', mongodb: 'MongoDB'};
 const data = () => S.nodes.filter(n => n.role === 'data');
 
+const isSpare = (d, id) => (d.spare || []).includes(id);
 function health(d) {
   const p = d.stats[d.primary];
   if (!S.quorum) return ['err', 'zapisy wstrzymane'];
@@ -88,6 +89,7 @@ function health(d) {
   if (!alive(node(d.primary) || {age: -1}) || !p?.running) return ['err', 'główny serwer nie działa'];
   if (d.members.length < 2) return ['warn', 'tylko jedna kopia'];
   if (!d.safe) return ['ok', 'działa, tryb szybki'];
+  if (!d.sync && !d.members.some(id => id !== d.primary && !isSpare(d, id))) return ['warn', 'zapisów nie potwierdza żadna kopia'];
   if (!d.sync) return ['warn', d.members.some(id => d.stats[id]?.error) ? 'kopia nie działa' : 'kopia się nadrabia'];
   return ['ok', 'każdy zapis w dwóch miejscach'];
 }
@@ -106,7 +108,7 @@ function mood() {
 
 function place(d, id) {
   const n = node(id), s = d.stats[id] || {}, main = d.primary === id;
-  const role = main ? 'główny' : d.sync === id ? 'pełna kopia' : 'kopia';
+  const role = main ? 'główny' : d.sync === id ? 'pełna kopia' : isSpare(d, id) ? 'zapasowa' : 'kopia';
   const bad = !n || !alive(n) || s.error;
   const what = !n || !alive(n) ? 'nie odpowiada' : s.error || (s.running ? (main || s.recv || d.sync === id ? 'działa' : 'nadrabia') : 'uruchamia się');
   return h('div.node' + (main ? '.main' : '') + (bad ? '.err' : ''), {}, h('b', {}, nname(id)), h('small', {}, role + ' · ' + what));
@@ -195,7 +197,13 @@ const swap = d => modal(`Przełączyć ${d.name} na ${nname(d.sync)}?`, h('p', {
 const pickNodes = (on, lock) => h('div.opts', {}, data().map(n => h('label.opt', {}, h('input', {type: 'checkbox', name: 'm', value: n.id, checked: on.includes(n.id), disabled: lock === n.id}), h('span', {}, h('b', {}, n.name), h('small', {}, lock === n.id ? 'tu baza jest teraz główna' : alive(n) ? 'działa' : 'nie odpowiada')))));
 const members = d => modal('Gdzie trzymać ' + d.name, h('div', {},
   h('p', {}, 'Baza potrzebuje co najmniej dwóch serwerów, żeby przeżyć awarię. Nowy serwer pobierze całość, zanim zacznie się liczyć jako kopia.'),
-  pickNodes(d.members, d.primary)), 'Zapisz', async f => { await run({cmd: 'members', name: d.name, members: [d.primary, ...f.getAll('m').filter(x => x !== d.primary)]}); toast('Zapisane.'); });
+  pickNodes(d.members, d.primary),
+  h('h3', {}, 'Kopie zapasowe'),
+  h('p', {}, 'Zapasowa kopia nadąża za bazą i obsługuje odczyt, a jej serwer nadal głosuje. Nie potwierdza jednak zapisów i nigdy sama nie przejmie bazy. Zaznacz przy serwerze słabym albo dalekim.'),
+  h('div.opts', {}, data().filter(n => n.id !== d.primary).map(n => h('label.opt', {}, h('input', {type: 'checkbox', name: 's', value: n.id, checked: isSpare(d, n.id)}), h('span', {}, h('b', {}, n.name), h('small', {}, 'tylko zapasowa')))))), 'Zapisz', async f => {
+  const m = [d.primary, ...f.getAll('m').filter(x => x !== d.primary)], s = f.getAll('s').filter(x => m.includes(x));
+  await run({cmd: 'members', name: d.name, members: m, ...(s.length || d.spare?.length ? {spare: s} : {})}); toast('Zapisane.');
+});
 
 const drop = d => modal('Usunąć bazę ' + d.name + '?', h('div', {},
   h('div.note.err', {}, 'Baza zniknie ze wszystkich serwerów, a aplikacje przestaną działać. Dane poleżą jeszcze tydzień w koszu na serwerach, ale odzyskanie ich wymaga pracy ręcznej. Backupy zostają.'),

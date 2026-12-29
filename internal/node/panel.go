@@ -697,7 +697,7 @@ func (p *panel) status(a account) any {
 func (p *panel) do(a account, in panelReq) (any, error) {
 	q := in.Do
 	switch q.Cmd {
-	case "public-off", "ca", "create", "restore", "members", "switch", "url", "backup", "backups", "invite", "update-check", "update-stop":
+	case "public-off", "ca", "create", "restore", "members", "spare", "switch", "url", "backup", "backups", "invite", "update-check", "update-stop":
 	case "backup-to", "drop", "rescue", "update", "public", "remove":
 		if err := p.confirm(a, in.Pass); err != nil {
 			return nil, err

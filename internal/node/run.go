@@ -505,7 +505,7 @@ func (r *run) keepSync(ctx context.Context, d state.DB, s engine.Status) error {
 	}
 	ready := func(lag int64) (l []copyOf) {
 		for _, x := range s.Replicas {
-			if x.Streaming && x.Lag < lag && slices.Contains(d.Members, x.Name) {
+			if x.Streaming && x.Lag < lag && d.Confirms(x.Name) {
 				l = append(l, copyOf{x.Name, r.n.mesh.RTT(x.Name), x.Lag})
 			}
 		}
@@ -525,6 +525,9 @@ func (r *run) keepSync(ctx context.Context, d state.DB, s engine.Status) error {
 		return nil
 	}
 	if d.Sync != "" {
+		if !d.Confirms(d.Sync) { // właśnie stała się zapasowa
+			return alone()
+		}
 		if s.Sync != d.Sync {
 			return r.pg.SetSync(ctx, d.Sync)
 		}
@@ -547,7 +550,7 @@ func (r *run) keepSync(ctx context.Context, d state.DB, s engine.Status) error {
 	}
 	if s.Sync != "" {
 		x, ok := find(s.Sync)
-		if !ok || !slices.Contains(d.Members, s.Sync) {
+		if !ok || !d.Confirms(s.Sync) {
 			return alone()
 		}
 		if !x.Sync {
@@ -675,7 +678,7 @@ func (r *run) keepSemi(ctx context.Context, d state.DB, s engine.Status) error {
 	}
 	ready := func(lag int64) (l []copyOf) {
 		for _, m := range d.Members {
-			if x, ok := r.peer(m); ok && s.LSN-x.LSN < lag {
+			if x, ok := r.peer(m); ok && d.Confirms(m) && s.LSN-x.LSN < lag {
 				l = append(l, copyOf{m, r.n.mesh.RTT(m), s.LSN - x.LSN})
 			}
 		}
@@ -694,6 +697,9 @@ func (r *run) keepSemi(ctx context.Context, d state.DB, s engine.Status) error {
 			return r.put(d)
 		}
 		return nil
+	}
+	if !d.Confirms(id) { // właśnie stała się zapasowa
+		return alone()
 	}
 	x, ok := r.peer(id)
 	if ok = ok && x.Semi && s.Clients == 1; !ok {

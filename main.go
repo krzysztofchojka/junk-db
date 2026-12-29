@@ -44,6 +44,8 @@ const usage = `junk-db KATALOG POLECENIE
   ca                                                    certyfikat do sprawdzania publicznych portów
   switch BAZA SERWER                                    planowane przełączenie
   members BAZA SERWER[,SERWER…]                         które serwery trzymają kopię
+  spare BAZA SERWER[,SERWER…]|-                         kopie zapasowe: nadążają, ale nie potwierdzają
+                                                        zapisów i nie przejmują bazy; - = żadna
   delete BAZA                                           usuwa bazę; dane leżą jeszcze tydzień w koszu
 
   update                                                nowa wersja na wszystkich serwerach, po kolei
@@ -248,6 +250,14 @@ func cmd(dir, name string, args []string) error {
 		if len(args) == 1 {
 			return ask(node.Req{Cmd: name, Name: args[0]})
 		}
+	case "spare":
+		if len(args) == 2 {
+			q := node.Req{Cmd: name, Name: args[0]}
+			if args[1] != "-" {
+				q.Members = strings.Split(args[1], ",")
+			}
+			return ask(q)
+		}
 	case "members":
 		if len(args) == 2 {
 			return ask(node.Req{Cmd: name, Name: args[0], Members: strings.Split(args[1], ",")})
@@ -304,9 +314,13 @@ func show(t string) error {
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\n", p.Name, p.Role, seen)
 	}
-	fmt.Fprintln(w, "\nBAZA\tPORTY\tGŁÓWNY\tPEŁNA KOPIA")
+	fmt.Fprintln(w, "\nBAZA\tPORTY\tGŁÓWNY\tPEŁNA KOPIA\tZAPASOWE")
 	for _, d := range s.State.DBs {
-		fmt.Fprintf(w, "%s\t%d, %d\t%s\t%s\n", d.Name, d.Port, d.ReadPort, who(d.Primary), who(d.Sync))
+		var spare []string
+		for _, id := range d.Spare {
+			spare = append(spare, who(id))
+		}
+		fmt.Fprintf(w, "%s\t%d, %d\t%s\t%s\t%s\n", d.Name, d.Port, d.ReadPort, who(d.Primary), who(d.Sync), strings.Join(spare, ", "))
 	}
 	w.Flush()
 	for id, x := range s.Seen {

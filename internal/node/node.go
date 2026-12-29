@@ -614,7 +614,7 @@ func (n *Node) successor(d state.DB) string {
 	}
 	best, lsn := "", int64(-1)
 	for _, m := range d.Members {
-		if m != d.Primary && alive(m) && n.seen[m].DBs[d.Name].LSN > lsn {
+		if m != d.Primary && d.Confirms(m) && alive(m) && n.seen[m].DBs[d.Name].LSN > lsn {
 			best, lsn = m, n.seen[m].DBs[d.Name].LSN
 		}
 	}
@@ -769,8 +769,14 @@ func (n *Node) change(name string, f func(*state.DB) error) (err error) {
 	return
 }
 
-// setMembers zmienia, które serwery trzymają kopię. Główny musi zostać.
-func (n *Node) setMembers(name string, ids []string) error {
+// setMembers zmienia, które serwery trzymają kopię i które z kopii są zapasowe.
+// Główny musi zostać. ids albo spare równe nil zostawia obecne.
+func (n *Node) setMembers(name string, ids, spare []string) error {
+	if len(spare) > 0 { // starsza wersja zgubiłaby to ustawienie
+		if err := n.all("0.5.6"); err != nil {
+			return err
+		}
+	}
 	nodes := n.peers()
 	var l []string
 	for _, id := range ids {
@@ -785,10 +791,23 @@ func (n *Node) setMembers(name string, ids []string) error {
 		if d.Move != "" {
 			return errors.New("trwa przełączanie, spróbuj za chwilę")
 		}
+		l := l
+		if ids == nil {
+			l = d.Members
+		}
 		if err := n.fits(d.Engine, slices.DeleteFunc(slices.Clone(l), func(id string) bool { return slices.Contains(d.Members, id) })); err != nil {
 			return err
 		}
 		if !slices.Contains(l, d.Primary) {
+			return errors.New("na tym serwerze baza jest główna; najpierw przełącz ją na inny")
+		}
+		if spare == nil {
+			spare = d.Spare
+		} else if i := slices.IndexFunc(spare, func(id string) bool { return !slices.Contains(l, id) }); ids == nil && i >= 0 {
+			return fmt.Errorf("serwer %.8s nie trzyma kopii tej bazy", spare[i])
+		}
+		d.Spare = slices.DeleteFunc(slices.Clone(spare), func(id string) bool { return !slices.Contains(l, id) })
+		if slices.Contains(d.Spare, d.Primary) {
 			return errors.New("na tym serwerze baza jest główna; najpierw przełącz ją na inny")
 		}
 		if d.Members = l; !slices.Contains(l, d.Sync) {

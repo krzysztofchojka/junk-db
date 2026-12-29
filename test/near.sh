@@ -51,4 +51,12 @@ sql "select i from t" | sort > "$D/baza"; lost=$(sort "$D/ok" | comm -23 - "$D/b
 echo "$eng: zapis z bliską $near ms, z daleką $far ms, po powrocie $back ms; potwierdzone $(wc -l < "$D/ok"), utracone $lost"
 [ "$lost" = 0 ] && [ $((far-near)) -gt 60 ] && [ $((back-near)) -lt 60 ]
 [ "$(grep -c 'jest bliżej' "$D/a.log")" -le 2 ]
+# Kopia zapasowa: b oddaje potwierdzanie dalekiej, nie da się na nią przełączyć i nie przejmie bazy po awarii a.
+main="n.get(d.get('primary',''),{}).get('name','-')"
+ns a "$J" "$D/a" spare app b; until_ "b jest zapasowa, potwierdza daleka" "$sync" c 60
+if ns a "$J" "$D/a" switch app b 2>/dev/null; then echo "przełączyła na zapasową"; exit 1; fi
+sql "insert into t values(777)"; sleep 1; stop a
+at=$SECONDS; while [ "$(st "$main" c)" != c ]; do [ "$(st "$main" c)" != b ] && [ $((SECONDS-at)) -lt 60 ] || { echo "po awarii główny: $(st "$main" c)"; exit 1; }; sleep .5; done; echo "po awarii a przejęła c, a nie zapasowa b: po $((SECONDS-at)) s"
+sleep 12; [ "$(st "$main" c) $(st "$sync" c)" = "c -" ] || { echo "zapasowa potwierdza zapisy"; exit 1; }
+ns c "$J" "$D/c" spare app -; for _ in $(seq 120); do [ "$(st "$sync" c)" = b ] && break; sleep .5; done; echo "bez ustawienia znów potwierdza: $(st "$sync" c)"; [ "$(st "$sync" c)" = b ]
 echo OK
